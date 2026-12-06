@@ -61,7 +61,7 @@ function fixture() {
   };
   context.window = context;
   vm.runInNewContext(fs.readFileSync('../Web/jellyemu.utils.js', 'utf8'), context);
-  return { state, load: (token, type = 'arraybuffer') => context.JellyEmu.downloadGame('/jellyemu/rom/game-1/game.chd', { Authorization: token }, type), clear: id => context.JellyEmu.clearRomCache(id) };
+  return { state, load: (token, type = 'arraybuffer', url = '/jellyemu/rom/game-1/game.chd') => context.JellyEmu.downloadGame(url, { Authorization: token }, type), clear: id => context.JellyEmu.clearRomCache(id) };
 }
 
 test('reuses a verified ROM while isolating users and invalidating changed files', async () => {
@@ -96,4 +96,19 @@ test('delete cached ROM removes the selected game', async () => {
   await clear('game-1');
   await load('user-a');
   assert.equal(state.gets, 2);
+});
+
+test('caches each file in a multi-file game and clears them together', async () => {
+  const { state, load, clear } = fixture();
+  const cue = '/jellyemu/rom/game-1/file/game.cue';
+  const track = '/jellyemu/rom/game-1/file/track.bin';
+  await load('user-a', 'arraybuffer', cue);
+  await load('user-a', 'arraybuffer', track);
+  await load('user-a', 'arraybuffer', cue);
+  await load('user-a', 'arraybuffer', track);
+  assert.equal(state.gets, 2);
+  await clear('game-1');
+  await load('user-a', 'arraybuffer', cue);
+  await load('user-a', 'arraybuffer', track);
+  assert.equal(state.gets, 4);
 });
