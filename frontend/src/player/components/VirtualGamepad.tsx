@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
 import type { InputButtonDefinition } from '../../types/player';
 import { PlayerBridge } from '../services/playerBridge';
 import { VirtualStick } from './VirtualStick';
@@ -79,7 +79,27 @@ export function VirtualGamepad({ buttons, schemeId, lefty, onOpenDiscSelect }: {
   onOpenDiscSelect?: () => void;
 }) {
   const active = useRef(new Map<number, number>());
+  const gamepad = useRef<HTMLDivElement>(null);
   const [pressed, setPressed] = useState<ReadonlySet<number>>(new Set());
+
+  useLayoutEffect(() => {
+    const element = gamepad.current;
+    if (!element) return;
+    const update = () => {
+      document.documentElement.style.setProperty('--je-game-area-height', `${Math.max(0, element.getBoundingClientRect().top - 8)}px`);
+    };
+    document.body.classList.add('je-touch-layout');
+    update();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(update);
+    observer?.observe(element);
+    window.addEventListener('resize', update);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', update);
+      document.body.classList.remove('je-touch-layout');
+      document.documentElement.style.removeProperty('--je-game-area-height');
+    };
+  }, []);
 
   useEffect(() => {
     const releaseAll = () => {
@@ -182,7 +202,7 @@ export function VirtualGamepad({ buttons, schemeId, lefty, onOpenDiscSelect }: {
     const centerStyle = 'rounded-full border border-white/40 bg-black/70 px-2 text-[10px] active:bg-white/30';
 
     return (
-      <div role="group" aria-label="Virtual gamepad" className="je-ps-gamepad font-semibold" data-left-handed={lefty}>
+      <div ref={gamepad} role="group" aria-label="Virtual gamepad" className="je-ps-gamepad font-semibold" data-left-handed={lefty}>
         <div className="je-ps-top">
           <div className="je-ps-left-shoulders flex gap-1" role="group" aria-label="Left shoulders">
             {renderAction(12, shoulderStyle)}
@@ -226,9 +246,10 @@ export function VirtualGamepad({ buttons, schemeId, lefty, onOpenDiscSelect }: {
 
   return (
     <div
+      ref={gamepad}
       role="group"
       aria-label="Virtual gamepad"
-      className="fixed bottom-[max(5rem,calc(4rem+env(safe-area-inset-bottom)))] left-[max(0.5rem,env(safe-area-inset-left))]
+      className="je-generic-gamepad fixed left-[max(0.5rem,env(safe-area-inset-left))]
         right-[max(0.5rem,env(safe-area-inset-right))] z-30 grid grid-cols-2 items-end gap-x-2 gap-y-1
         min-[540px]:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]"
     >
