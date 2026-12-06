@@ -8,6 +8,10 @@ import {
   GamepadDetails
 } from '../../types/player';
 import { PlayerSessionTracker } from './playerSession';
+import { romCache } from './romCache';
+import { RetroAchievementsService, PlayerAchievementItem } from './retroAchievementsService';
+import { ClipRecorder, ClipQualityPreset } from './clipRecorder';
+import { downloadRomWithProgress } from './romDownloader';
 
 export class PlayerBridge {
   private static emu: RetroKit | null = null;
@@ -55,7 +59,7 @@ export class PlayerBridge {
     this.init(config);
 
     // Determine custom data directory in JellyEmu for WASM cores and engine assets
-    const dataBase = (config.dataBaseUrl || this.getUrl('/jellyemu/data')).replace(/\/$/, '');
+    const dataBase = this.getUrl('/jellyemu/data-v4').replace(/\/$/, '');
     const ejsBase = this.getUrl('/jellyemu/ejs/cores').replace(/\/$/, '');
     const playBase = this.getUrl('/jellyemu/play/runtime').replace(/\/$/, '');
     const assetPaths = {
@@ -97,7 +101,7 @@ export class PlayerBridge {
     }
 
     // Fetch RetroAchievements credentials if user is logged in
-    let retroAchievements: { username?: string; token?: string; hardcore?: boolean } | undefined;
+    let retroAchievements: { username?: string; token?: string; connectToken?: string; hardcore?: boolean; apiEndpoint?: string } | undefined;
     if (config.userId) {
       try {
         const raResp = await fetch(this.getUrl(`/jellyemu/prefs/${config.userId}?scope=ra`), {
@@ -107,27 +111,34 @@ export class PlayerBridge {
           const raData = await raResp.json();
           const prefs = raData?.preferences || raData;
           const username = prefs?.raUsername || prefs?.username;
-          const token = prefs?.raToken || prefs?.token;
-          if (username && token) {
+          const token = prefs?.raApiKey || prefs?.raToken || prefs?.token;
+          const connectToken = prefs?.raConnectToken;
+          if (username && (token || connectToken)) {
             retroAchievements = {
               username,
               token,
-              hardcore: prefs?.raHardcore === true || prefs?.raHardcore === 'true' || prefs?.hardcore === true
+              connectToken,
+              hardcore: prefs?.raHardcore === true || prefs?.raHardcore === 'true' || prefs?.hardcore === true,
+              apiEndpoint: this.getUrl('/jellyemu/retroachievements/dorequest.php')
             };
           }
         }
       } catch (_) {}
     }
 
-    // Instantiate RetroKit universal orchestrator with custom data directory and per-engine paths
+    // Instantiate RetroKit universal orchestrator without passing retroAchievements
+    // directly so RetroKit does not fire unauthenticated /r=login or /ra-api/dorequest.php
+    // requests; RetroAchievementsService handles RA lifecycle via JellyEmu's backend.
     this.emu = new RetroKit({
       canvas,
       assetBaseUrl,
       assetPaths,
       fetchHeaders: this.getAuthHeaders(),
-      retroAchievements,
-      debug: false
+      debug: this.isDebugEnabled()
     });
+    if (this.emu.achievements) {
+      (this.emu.achievements as any)._defaultApi = this.getUrl('/jellyemu/retroachievements/dorequest.php');
+    }
     (window as any).emu = this.emu;
 
     // Core Lifecycle Event Listeners
@@ -135,6 +146,10 @@ export class PlayerBridge {
     const launchSlot = (config.launchSlot && config.launchSlot > 0)
       ? config.launchSlot
       : (urlSlotParam > 0 ? urlSlotParam : 0);
+    const prefetchedLaunchState =
+      launchSlot > 0 && config.itemId && config.userId
+        ? this.fetchStateBytes(config.itemId, config.userId, launchSlot)
+        : null;
 
     this.emu.on('ready', ({ core }) => {
       this.notify({
@@ -146,9 +161,25 @@ export class PlayerBridge {
       const loader = document.getElementById('je-loader');
       if (loader) loader.classList.add('je-dismiss');
 
+      const isLibretroCore = !['play', 'pico8', 'ruffle', 'love'].includes((core || '').toLowerCase());
+      RetroAchievementsService.initializeForGame({
+        itemId: config.itemId,
+        userId: config.userId,
+        gameName: config.gameName,
+        core,
+        isLibretroCore,
+        getUrl: (p) => this.getUrl(p),
+        getAuthHeaders: () => this.getAuthHeaders(),
+        emu: this.emu,
+        username: retroAchievements?.username,
+        token: retroAchievements?.token,
+        connectToken: retroAchievements?.connectToken,
+        hardcore: retroAchievements?.hardcore
+      }).catch(() => {});
+
       if (launchSlot > 0 && config.itemId && config.userId) {
         setTimeout(() => {
-          this.loadState(config.itemId, config.userId!, launchSlot)
+          this.loadState(config.itemId, config.userId!, launchSlot, prefetchedLaunchState)
             .then((ok) => {
               if (ok) {
                 this.notify({
@@ -175,6 +206,10 @@ export class PlayerBridge {
 
     this.emu.on('sramModified', () => {
       this.queueSramSync();
+    });
+
+    this.emu.on('achievementsLoaded', ({ achievements }) => {
+      RetroAchievementsService.syncFromRetroKitLoaded(achievements);
     });
 
     this.emu.on('achievementUnlocked', ({ achievement, hardcore }) => {
@@ -303,6 +338,7 @@ export class PlayerBridge {
       core: config.core,
       system: config.platformTag,
       platformTag: config.platformTag,
+      preserveCanvas: config.inputScheme?.id === 'dos' ? true : undefined,
       fileName: resolvedFileName,
       gameId: config.itemId,
       bios: biosMap,
@@ -435,6 +471,17 @@ export class PlayerBridge {
     return (window as any).JellyEmu?.baseUrl || (window as any).JellyEmuConfig?.baseUrl || (cfg as any)?.baseUrl || '';
   }
 
+  public static isDebugEnabled(): boolean {
+    try {
+      if (typeof window === 'undefined') return false;
+      if ((window as any).JellyEmuDebug === true) return true;
+      if (localStorage.getItem('jellyemu_debug') === '1') return true;
+      return new URLSearchParams(window.location.search).get('debug') === '1';
+    } catch {
+      return false;
+    }
+  }
+
   public static getUrl(path: string): string {
     if (path.startsWith('http://') || path.startsWith('https://')) return path;
     const base = this.getBaseUrl();
@@ -546,10 +593,37 @@ export class PlayerBridge {
     } catch (_) {}
   }
 
+  public static async unlockRetroAchievement(achievementId: number): Promise<{ success: boolean; error?: string }> {
+    const hardcore = Boolean((this.emu?.achievements as any)?.hardcore);
+    return RetroAchievementsService.unlockAchievement({
+      achievementId,
+      itemId: this.config?.itemId,
+      userId: this.config?.userId,
+      hardcore,
+      getUrl: (p) => this.getUrl(p),
+      getAuthHeaders: () => this.getAuthHeaders(),
+      emu: this.emu,
+      onUnlocked: (ach: PlayerAchievementItem, hc: boolean) => {
+        this.playAchievementSound();
+        this.notify({
+          message: `Achievement Unlocked: ${ach.title}`,
+          subtext: `${ach.points} Points${hc ? ' [Hardcore]' : ''} - ${ach.description}`,
+          icon: 'trophy',
+          variant: 'warning',
+          duration: 6000
+        });
+      }
+    });
+  }
+
   public static exit(): void {
     this.notify({ message: 'Exiting Game...', subtext: 'Closing session', icon: 'exit', variant: 'default' });
     this.flushSramImmediate();
+    if (ClipRecorder.isRecording()) {
+      ClipRecorder.stop().catch(() => {});
+    }
     PlayerSessionTracker.stop();
+    RetroAchievementsService.stopLoop();
 
     if (this.emu) {
       this.emu.destroy();
@@ -644,8 +718,9 @@ export class PlayerBridge {
     }
   }
 
-  public static async deleteCachedRom(_itemId?: string): Promise<boolean> {
+  public static async deleteCachedRom(itemId?: string): Promise<boolean> {
     try {
+      const cacheDeleted = itemId ? await romCache.delete(itemId) : await romCache.clear();
       const e = this.getEmulator();
       if (e && e.gameManager && typeof e.gameManager.deleteCache === 'function') {
         e.gameManager.deleteCache();
@@ -658,7 +733,7 @@ export class PlayerBridge {
           }
         }
       }
-      return true;
+      return cacheDeleted;
     } catch {
       return false;
     }
@@ -805,16 +880,30 @@ export class PlayerBridge {
   }
 
   // Saves & States
-  public static async checkSlotSave(itemId: string, userId: string, slot: number): Promise<boolean> {
+  public static async getSlotSaveInfo(
+    itemId: string,
+    userId: string,
+    slot: number
+  ): Promise<{ hasSave: boolean; timestamp?: string }> {
     try {
-      const resp = await fetch(this.getUrl(`/jellyemu/save/${itemId}/${userId}?slot=${slot}`), {
-        method: 'HEAD',
-        headers: this.getAuthHeaders()
+      const resp = await fetch(this.getUrl(`/jellyemu/save/exists/${itemId}/${userId}?slot=${slot}`), {
+        headers: this.getAuthHeaders(),
+        cache: 'no-store'
       });
-      return resp.ok;
+      if (!resp.ok) return { hasSave: false };
+      const data = await resp.json();
+      return {
+        hasSave: Boolean(data?.exists),
+        timestamp: typeof data?.lastModified === 'string' ? data.lastModified : undefined
+      };
     } catch {
-      return false;
+      return { hasSave: false };
     }
+  }
+
+  public static async checkSlotSave(itemId: string, userId: string, slot: number): Promise<boolean> {
+    const info = await this.getSlotSaveInfo(itemId, userId, slot);
+    return info.hasSave;
   }
 
   public static async getSlotScreenshot(itemId: string, userId: string, slot: number): Promise<string | null> {
@@ -838,57 +927,40 @@ export class PlayerBridge {
         const record = await this.emu.state.saveState(slotIndex);
         if (!record || !record.data) return false;
 
-        const resp = await fetch(this.getUrl(`/jellyemu/save/${itemId}/${userId}?slot=${slot}`), {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/octet-stream',
-            ...this.getAuthHeaders()
-          },
-          body: record.data
-        });
-        if (!resp.ok) throw new Error('Save rejected');
+        const payload = await this.compressState(record.data);
+        const uploaded = await this.uploadSavePayload(itemId, userId, slot, payload);
+        if (!uploaded) throw new Error('Save rejected');
 
-        // Screenshot upload (prefer direct preserved-buffer canvas capture to avoid core cmd_take_screenshot glitches)
-        const canvasShot = this.captureCanvas('image/png');
-        if (canvasShot) {
-          fetch(this.getUrl(`/jellyemu/save-screenshot/${itemId}/${userId}/${slot}`), {
+        // Upload thumbnail screenshot before resolving so callers refreshing slots see the updated thumbnail
+        const canvasShot = this.captureCanvas('image/webp', 0.8, 640);
+        let shotDataUrl: string | null = canvasShot;
+        if (!shotDataUrl && record.metadata?.screenshot) {
+          const shot = record.metadata.screenshot;
+          if (typeof shot === 'string') {
+            shotDataUrl = shot;
+          } else if (shot instanceof Blob) {
+            shotDataUrl = await new Promise<string | null>((resolve) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve((reader.result as string) || null);
+              reader.onerror = () => resolve(null);
+              reader.readAsDataURL(shot);
+            });
+          }
+        }
+        if (shotDataUrl) {
+          await fetch(this.getUrl(`/jellyemu/save-screenshot/${itemId}/${userId}/${slot}`), {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
               ...this.getAuthHeaders()
             },
-            body: JSON.stringify({ dataUrl: canvasShot })
+            body: JSON.stringify({ dataUrl: shotDataUrl })
           }).catch(() => {});
-        } else if (record.metadata?.screenshot) {
-          const shot = record.metadata.screenshot;
-          if (typeof shot === 'string') {
-            fetch(this.getUrl(`/jellyemu/save-screenshot/${itemId}/${userId}/${slot}`), {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                ...this.getAuthHeaders()
-              },
-              body: JSON.stringify({ dataUrl: shot })
-            }).catch(() => {});
-          } else if (shot instanceof Blob) {
-            const reader = new FileReader();
-            reader.onload = () => {
-              const dataUrl = reader.result as string;
-              if (dataUrl) {
-                fetch(this.getUrl(`/jellyemu/save-screenshot/${itemId}/${userId}/${slot}`), {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    ...this.getAuthHeaders()
-                  },
-                  body: JSON.stringify({ dataUrl })
-                }).catch(() => {});
-              }
-            };
-            reader.readAsDataURL(shot);
-          }
         }
 
+        try {
+          window.dispatchEvent(new CustomEvent('jellyemu:saves-updated', { detail: { itemId, userId, slot } }));
+        } catch (_) {}
         return true;
       } catch (err) {
         console.error('[PlayerBridge] Save state failed:', err);
@@ -916,8 +988,8 @@ export class PlayerBridge {
 
       if (!resp.ok) throw new Error('Save rejected');
 
-      // Upload screenshot
-      const dataUrl = this.captureCanvas();
+      // Upload compressed thumbnail screenshot
+      const dataUrl = this.captureCanvas('image/webp', 0.8, 640);
       if (dataUrl) {
         fetch(this.getUrl(`/jellyemu/save-screenshot/${itemId}/${userId}/${slot}`), {
           method: 'POST',
@@ -936,22 +1008,154 @@ export class PlayerBridge {
     }
   }
 
-  public static async loadState(itemId: string, userId: string, slot: number): Promise<boolean> {
+  private static runSaveWorker(op: 'compress' | 'decompress', data: Uint8Array): Promise<Uint8Array | null> {
+    if (typeof Worker === 'undefined') return Promise.resolve(null);
+    return new Promise((resolve) => {
+      try {
+        const worker = new Worker(new URL('./saveState.worker.ts', import.meta.url), { type: 'module' });
+        const copy = data.slice().buffer;
+        worker.onmessage = (e: MessageEvent<any>) => {
+          worker.terminate();
+          resolve(e.data?.buffer ? new Uint8Array(e.data.buffer) : null);
+        };
+        worker.onerror = () => {
+          worker.terminate();
+          resolve(null);
+        };
+        worker.postMessage({ op, buffer: copy }, [copy]);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  private static async uploadSavePayload(
+    itemId: string,
+    userId: string,
+    slot: number,
+    payload: Uint8Array
+  ): Promise<boolean> {
+    const CHUNK_THRESHOLD = 4 * 1024 * 1024; // 4 MB
+    const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB
+
+    if (payload.byteLength >= CHUNK_THRESHOLD) {
+      try {
+        const startResp = await fetch(this.getUrl(`/jellyemu/save/${itemId}/${userId}/start?slot=${slot}`), {
+          method: 'POST',
+          headers: this.getAuthHeaders()
+        });
+        if (startResp.ok) {
+          const { uploadId } = await startResp.json();
+          if (uploadId) {
+            try {
+              for (let offset = 0; offset < payload.byteLength; offset += CHUNK_SIZE) {
+                const slice = payload.subarray(offset, Math.min(payload.byteLength, offset + CHUNK_SIZE));
+                const chunkResp = await fetch(
+                  this.getUrl(`/jellyemu/save/${itemId}/${userId}/chunk/${uploadId}`),
+                  {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/octet-stream',
+                      ...this.getAuthHeaders()
+                    },
+                    body: slice as unknown as BodyInit
+                  }
+                );
+                if (!chunkResp.ok) throw new Error(`Chunk upload failed (${chunkResp.status})`);
+              }
+
+              const finishResp = await fetch(
+                this.getUrl(`/jellyemu/save/${itemId}/${userId}/finish/${uploadId}`),
+                {
+                  method: 'POST',
+                  headers: this.getAuthHeaders()
+                }
+              );
+              if (finishResp.ok) return true;
+              throw new Error(`Finish failed (${finishResp.status})`);
+            } catch (chunkErr) {
+              void fetch(this.getUrl(`/jellyemu/save/${itemId}/${userId}/abort/${uploadId}`), {
+                method: 'POST',
+                headers: this.getAuthHeaders()
+              }).catch(() => {});
+              throw chunkErr;
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('[PlayerBridge] Chunked save upload failed, falling back to single POST:', err);
+      }
+    }
+
+    const resp = await fetch(this.getUrl(`/jellyemu/save/${itemId}/${userId}?slot=${slot}`), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        ...this.getAuthHeaders()
+      },
+      body: payload as unknown as BodyInit
+    });
+    return resp.ok;
+  }
+
+  private static async compressState(data: Uint8Array): Promise<Uint8Array> {
+    if (data.byteLength < 256) return data;
+    const workerOut = await this.runSaveWorker('compress', data);
+    if (workerOut) return workerOut;
+    if (typeof CompressionStream === 'undefined') return data;
     try {
-      const resp = await fetch(this.getUrl(`/jellyemu/save/${itemId}/${userId}?slot=${slot}`), {
-        headers: this.getAuthHeaders(),
-        cache: 'no-store'
-      });
-      if (!resp.ok) throw new Error('Failed to download state');
-      const buf = await resp.arrayBuffer();
+      const stream = new Blob([data as unknown as BlobPart]).stream().pipeThrough(new CompressionStream('gzip'));
+      const compressed = new Uint8Array(await new Response(stream).arrayBuffer());
+      return compressed.byteLength > 0 && compressed.byteLength < data.byteLength ? compressed : data;
+    } catch {
+      return data;
+    }
+  }
+
+  private static async decompressState(data: Uint8Array): Promise<Uint8Array> {
+    if (data.byteLength < 2 || data[0] !== 0x1f || data[1] !== 0x8b) {
+      return data;
+    }
+    const workerOut = await this.runSaveWorker('decompress', data);
+    if (workerOut) return workerOut;
+    if (typeof DecompressionStream === 'undefined') return data;
+    try {
+      const stream = new Blob([data as unknown as BlobPart]).stream().pipeThrough(new DecompressionStream('gzip'));
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    } catch {
+      return data;
+    }
+  }
+
+  private static async fetchStateBytes(itemId: string, userId: string, slot: number): Promise<Uint8Array | null> {
+    try {
+      const url = this.getUrl(`/jellyemu/save/${itemId}/${userId}?slot=${slot}`);
+      const dl = await downloadRomWithProgress(url, this.getAuthHeaders());
+      if (!dl.ok || !dl.buffer) return null;
+      const raw = new Uint8Array(dl.buffer);
+      return await this.decompressState(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  public static async loadState(
+    itemId: string,
+    userId: string,
+    slot: number,
+    prefetched?: Promise<Uint8Array | null> | null
+  ): Promise<boolean> {
+    try {
+      const stateBytes = (await prefetched) ?? (await this.fetchStateBytes(itemId, userId, slot));
+      if (!stateBytes) throw new Error('Failed to download state');
 
       if (this.emu) {
-        return await this.emu.state.loadState(new Uint8Array(buf));
+        return await this.emu.state.loadState(stateBytes);
       }
 
       const gm = this.getGameManager();
       if (!gm) return false;
-      gm.loadState(new Uint8Array(buf));
+      gm.loadState(stateBytes);
       return true;
     } catch (err) {
       console.error('[PlayerBridge] Load state failed:', err);
@@ -1042,7 +1246,9 @@ export class PlayerBridge {
         },
         body
       });
-      console.log('[PlayerBridge] Battery SRAM synchronized successfully.');
+      if (this.isDebugEnabled()) {
+        console.log('[PlayerBridge] Battery SRAM synchronized successfully.');
+      }
     } catch (err) {
       console.warn('[PlayerBridge] Battery SRAM flush failed:', err);
     }
@@ -1098,26 +1304,43 @@ export class PlayerBridge {
   }
 
   // Screenshots
-  public static captureCanvas(format = 'image/jpeg', quality = 0.9): string | null {
+  public static captureCanvas(format = 'image/jpeg', quality = 0.9, maxWidth?: number): string | null {
     try {
-      const canvas = (document.getElementById('retrokit-canvas') ||
+      const canvas = (document.querySelector<HTMLCanvasElement>('#retrokit-canvas, canvas[data-retrokit-canvas]') ||
         document.querySelector('canvas:not([data-hud-canvas])')) as HTMLCanvasElement | null;
       if (canvas && canvas.width > 0 && canvas.height > 0) {
+        const encode = (c: HTMLCanvasElement): string => {
+          const url = c.toDataURL(format, quality);
+          if (format === 'image/webp' && url.startsWith('data:image/png')) {
+            return c.toDataURL('image/jpeg', quality);
+          }
+          return url;
+        };
+
         const dpr = window.devicePixelRatio || 1;
-        const displayW = Math.round((canvas.clientWidth || canvas.width) * dpr);
-        const displayH = Math.round((canvas.clientHeight || canvas.height) * dpr);
-        if (displayW > canvas.width || displayH > canvas.height) {
+        let targetW = Math.round((canvas.clientWidth || canvas.width) * dpr);
+        let targetH = Math.round((canvas.clientHeight || canvas.height) * dpr);
+        const needsDownscale = Boolean(maxWidth && maxWidth > 0 && Math.max(canvas.width, targetW) > maxWidth);
+        if (needsDownscale && maxWidth) {
+          const srcW = Math.max(canvas.width, targetW);
+          const srcH = Math.max(canvas.height, targetH);
+          const scale = maxWidth / srcW;
+          targetW = Math.max(1, Math.round(srcW * scale));
+          targetH = Math.max(1, Math.round(srcH * scale));
+        }
+
+        if (needsDownscale || targetW > canvas.width || targetH > canvas.height) {
           const offscreen = document.createElement('canvas');
-          offscreen.width = displayW;
-          offscreen.height = displayH;
+          offscreen.width = targetW;
+          offscreen.height = targetH;
           const ctx = offscreen.getContext('2d');
           if (ctx) {
-            ctx.imageSmoothingEnabled = false;
-            ctx.drawImage(canvas, 0, 0, displayW, displayH);
-            return offscreen.toDataURL(format, quality);
+            ctx.imageSmoothingEnabled = needsDownscale;
+            ctx.drawImage(canvas, 0, 0, targetW, targetH);
+            return encode(offscreen);
           }
         }
-        return canvas.toDataURL(format, quality);
+        return encode(canvas);
       }
     } catch (e) {
       console.warn('[PlayerBridge] Screenshot capture failed:', e);
@@ -1151,26 +1374,34 @@ export class PlayerBridge {
 
     try {
       const cfg = this.getConfig();
+      let savedToLibrary = false;
       if (cfg?.screenshotsToLibrary) {
-        if (!dataUrl && blob) {
-          dataUrl = await new Promise<string | null>((resolve) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve((reader.result as string) || null);
-            reader.onerror = () => resolve(null);
-            reader.readAsDataURL(blob!);
+        try {
+          if (!dataUrl && blob) {
+            dataUrl = await new Promise<string | null>((resolve) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve((reader.result as string) || null);
+              reader.onerror = () => resolve(null);
+              reader.readAsDataURL(blob!);
+            });
+          }
+          if (!dataUrl) throw new Error('Failed to encode screenshot');
+          const resp = await fetch(this.getUrl(`/jellyemu/screenshot/${itemId}`), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...this.getAuthHeaders()
+            },
+            body: JSON.stringify({ dataUrl, gameName })
           });
+          if (!resp.ok) throw new Error(`Upload failed (${resp.status})`);
+          savedToLibrary = true;
+        } catch (uploadErr) {
+          console.warn('[PlayerBridge] Screenshot upload failed, falling back to browser download:', uploadErr);
         }
-        if (!dataUrl) throw new Error('Failed to encode screenshot');
-        const resp = await fetch(this.getUrl(`/jellyemu/screenshot/${itemId}`), {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...this.getAuthHeaders()
-          },
-          body: JSON.stringify({ dataUrl, gameName })
-        });
-        if (!resp.ok) throw new Error(`Upload failed (${resp.status})`);
-      } else {
+      }
+
+      if (!savedToLibrary) {
         const downloadUrl = blob ? URL.createObjectURL(blob) : dataUrl!;
         const a = document.createElement('a');
         a.href = downloadUrl;
@@ -1183,13 +1414,190 @@ export class PlayerBridge {
           setTimeout(() => URL.revokeObjectURL(downloadUrl), 5000);
         }
       }
-      this.notify({ message: 'Screenshot Captured', subtext: cfg?.screenshotsToLibrary ? 'Saved to library' : 'Downloaded PNG', icon: 'screenshot', variant: 'success' });
+
+      this.notify({
+        message: 'Screenshot Captured',
+        subtext: savedToLibrary ? 'Saved to library' : 'Downloaded PNG',
+        icon: 'screenshot',
+        variant: 'success'
+      });
       return true;
     } catch (err) {
       console.error('[PlayerBridge] Take screenshot failed:', err);
       this.notify({ message: 'Screenshot Failed', subtext: 'Capture failed', icon: 'screenshot', variant: 'danger' });
       return false;
     }
+  }
+
+  // Gameplay Clip Recording
+  private static _clipUploadId: string | null = null;
+  private static _clipUploadItemId: string | null = null;
+  private static _clipUploadChain: Promise<void> = Promise.resolve();
+  private static _clipUploadFailed = false;
+
+  public static isClipRecordingSupported(): boolean {
+    return ClipRecorder.isSupported();
+  }
+
+  public static isClipRecording(): boolean {
+    return ClipRecorder.isRecording();
+  }
+
+  public static getClipElapsedMs(): number {
+    return ClipRecorder.getElapsedMs();
+  }
+
+  public static async startClipRecording(
+    itemId: string,
+    preset: ClipQualityPreset = 'balanced'
+  ): Promise<{ ok: boolean; hasAudio: boolean; error?: string }> {
+    const cfg = this.getConfig();
+    const { ext } = ClipRecorder.getNextFormat();
+    this._clipUploadId = null;
+    this._clipUploadItemId = null;
+    this._clipUploadChain = Promise.resolve();
+    this._clipUploadFailed = false;
+
+    if (cfg?.clipsToLibrary && itemId) {
+      try {
+        const startResp = await fetch(this.getUrl(`/jellyemu/clip/${itemId}/start?ext=${encodeURIComponent(ext)}`), {
+          method: 'POST',
+          headers: this.getAuthHeaders()
+        });
+        if (startResp.ok) {
+          const data = await startResp.json();
+          if (data?.uploadId) {
+            this._clipUploadId = data.uploadId;
+            this._clipUploadItemId = itemId;
+          }
+        }
+      } catch (err) {
+        console.warn('[PlayerBridge] Could not start streaming clip upload, will record locally:', err);
+      }
+    }
+
+    const uploadId = this._clipUploadId;
+    const uploadItemId = this._clipUploadItemId;
+    const res = ClipRecorder.start(this.emu, {
+      preset,
+      onChunk: uploadId && uploadItemId
+        ? (chunk: Blob) => {
+            this._clipUploadChain = this._clipUploadChain.then(async () => {
+              if (this._clipUploadFailed) return;
+              try {
+                const resp = await fetch(this.getUrl(`/jellyemu/clip/${uploadItemId}/chunk/${uploadId}`), {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/octet-stream',
+                    ...this.getAuthHeaders()
+                  },
+                  body: chunk
+                });
+                if (!resp.ok) {
+                  this._clipUploadFailed = true;
+                }
+              } catch (_) {
+                this._clipUploadFailed = true;
+              }
+            });
+          }
+        : undefined
+    });
+
+    if (res.ok) {
+      this.notify({
+        message: 'Recording Clip',
+        subtext: res.hasAudio ? 'Capturing video & audio' : 'Capturing video',
+        icon: 'video',
+        variant: 'accent'
+      });
+    } else {
+      if (uploadId && uploadItemId) {
+        void fetch(this.getUrl(`/jellyemu/clip/${uploadItemId}/abort/${uploadId}`), {
+          method: 'POST',
+          headers: this.getAuthHeaders()
+        }).catch(() => {});
+        this._clipUploadId = null;
+        this._clipUploadItemId = null;
+      }
+      this.notify({
+        message: 'Recording Failed',
+        subtext: res.error || 'Could not start recording',
+        icon: 'alert',
+        variant: 'danger'
+      });
+    }
+    return res;
+  }
+
+  private static downloadClipBlob(blob: Blob, gameName: string, ext: string): void {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${gameName || 'clip'}-${Date.now()}.${ext}`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  public static async stopClipRecording(_itemId: string, gameName: string): Promise<boolean> {
+    const uploadId = this._clipUploadId;
+    const uploadItemId = this._clipUploadItemId;
+    const result = await ClipRecorder.stop();
+
+    if (uploadId && uploadItemId) {
+      await this._clipUploadChain;
+      this._clipUploadId = null;
+      this._clipUploadItemId = null;
+
+      if (!this._clipUploadFailed) {
+        try {
+          const finishResp = await fetch(this.getUrl(`/jellyemu/clip/${uploadItemId}/finish/${uploadId}`), {
+            method: 'POST',
+            headers: this.getAuthHeaders()
+          });
+          if (finishResp.ok) {
+            this.notify({
+              message: 'Gameplay Clip Saved',
+              subtext: 'Saved to Jellyfin library',
+              icon: 'video',
+              variant: 'success'
+            });
+            return true;
+          }
+        } catch (err) {
+          console.warn('[PlayerBridge] Failed to finalize streamed clip:', err);
+        }
+      }
+
+      void fetch(this.getUrl(`/jellyemu/clip/${uploadItemId}/abort/${uploadId}`), {
+        method: 'POST',
+        headers: this.getAuthHeaders()
+      }).catch(() => {});
+      this.notify({
+        message: 'Clip Upload Failed',
+        subtext: 'Could not save streamed clip to library',
+        icon: 'alert',
+        variant: 'danger'
+      });
+      return false;
+    }
+
+    if (!result || !result.blob || result.blob.size === 0) {
+      this.notify({ message: 'Clip Empty', subtext: 'No video frames captured', icon: 'alert', variant: 'warning' });
+      return false;
+    }
+
+    this.downloadClipBlob(result.blob, gameName, result.ext);
+    this.notify({
+      message: 'Gameplay Clip Ready',
+      subtext: `Downloaded .${result.ext.toUpperCase()}`,
+      icon: 'video',
+      variant: 'success'
+    });
+    return true;
   }
 
   // Cheats
@@ -1797,12 +2205,13 @@ export class PlayerBridge {
     for (const [pKey, binds] of Object.entries(playerBindings)) {
       const pIdx = Number(pKey);
       if (Number.isNaN(pIdx) || pIdx < 0 || pIdx >= maxP || !binds) continue;
-      const channel = this.emu.input.player(pIdx);
+      const channel = this.emu.input.player(pIdx) as any;
       channel.clearBindings();
 
       for (const [idKey, bind] of Object.entries(binds)) {
         const btnId = Number(idKey);
         if (!bind || Number.isNaN(btnId) || btnId >= 24) continue;
+        if (this._activeButtonIds && !this._activeButtonIds.has(btnId)) continue;
 
         const stdBtn = this.JE_ID_TO_BUTTON[btnId];
         const stdAxis = this.JE_ID_TO_AXIS[btnId];
@@ -1812,7 +2221,9 @@ export class PlayerBridge {
           if (kc && kc > 0) {
             for (const code of this.keyCodeToCodes(kc)) {
               if (stdBtn) channel.setKeyBinding(stdBtn, code);
-              else if (stdAxis) channel.setKeyAxisBinding(stdAxis.axis, stdAxis.direction, code);
+              else if (stdAxis) {
+                channel.setKeyAxisBinding(stdAxis.axis, stdAxis.direction, code);
+              }
             }
           }
         }
@@ -1824,7 +2235,9 @@ export class PlayerBridge {
             const gpIdx = this.resolveGamepadIndex(part);
             if (gpIdx !== null) {
               if (stdBtn) channel.setGamepadBinding(stdBtn, gpIdx);
-              else if (stdAxis) channel.setGamepadAxisButtonBinding(stdAxis.axis, stdAxis.direction, gpIdx);
+              else if (stdAxis) {
+                channel.setGamepadAxisButtonBinding(stdAxis.axis, stdAxis.direction, gpIdx);
+              }
               continue;
             }
             const gpAxis = this.resolveGamepadAxis(part);
@@ -1832,18 +2245,17 @@ export class PlayerBridge {
               if (stdBtn) {
                 channel.setGamepadAxisToButtonBinding(gpAxis.gpAxisIndex, gpAxis.gpDir, stdBtn);
               } else if (stdAxis) {
-                const isDefaultSameAxis =
-                  (stdAxis.axis === 'L_STICK_X' && gpAxis.gpAxisIndex === 0 && gpAxis.gpDir === stdAxis.direction) ||
-                  (stdAxis.axis === 'L_STICK_Y' && gpAxis.gpAxisIndex === 1 && gpAxis.gpDir === stdAxis.direction) ||
-                  (stdAxis.axis === 'R_STICK_X' && gpAxis.gpAxisIndex === 2 && gpAxis.gpDir === stdAxis.direction) ||
-                  (stdAxis.axis === 'R_STICK_Y' && gpAxis.gpAxisIndex === 3 && gpAxis.gpDir === stdAxis.direction);
-                if (!isDefaultSameAxis) {
-                  channel.setGamepadAxisToAxisBinding(gpAxis.gpAxisIndex, gpAxis.gpDir, stdAxis.axis, stdAxis.direction);
-                }
+                channel.setGamepadAxisToAxisBinding(gpAxis.gpAxisIndex, gpAxis.gpDir, stdAxis.axis, stdAxis.direction);
               }
             }
           }
         }
+      }
+
+      if (this.isDebugEnabled()) {
+        console.info(
+          `[PlayerBridge] Applied input bindings P${pIdx}: gpButtons=${channel._gamepadBindings?.size ?? 0}, gpAxisToBtn=${channel._gamepadAxisToButtonBindings?.size ?? 0}, gpAxisToAxis=${channel._gamepadAxisToAxisBindings?.size ?? 0}`
+        );
       }
     }
   }

@@ -147,7 +147,7 @@ export function usePlayerHUD(autoHideMs: number = 3000) {
     };
   }, [fpsMode]);
 
-  // Auto-hide HUD on inactivity unless a modal is open or dock is minimized
+  // Auto-hide the HUD during gameplay unless a modal is open.
   useEffect(() => {
     if (hasOpenModal) {
       setVisible(true);
@@ -156,7 +156,7 @@ export function usePlayerHUD(autoHideMs: number = 3000) {
 
     let timer: any;
     const onActivity = (event?: Event) => {
-      if (event?.type === 'touchstart' && (event.target as Element | null)?.closest?.('[aria-label="Virtual gamepad"]')) return;
+      if (event?.type === 'touchstart' && (event.target as Element | null)?.closest?.('[aria-label="Virtual gamepad"], [aria-label="DOS gamepad"], [aria-label="DOS touch controls"]')) return;
       setVisible(true);
       clearTimeout(timer);
       timer = setTimeout(() => {

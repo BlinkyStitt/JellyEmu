@@ -11,9 +11,13 @@ import { InGameInputMapModal } from './components/InGameInputMapModal';
 import { InGameNetplayModal } from './components/InGameNetplayModal';
 import { InGameCoreOptionsModal } from './components/InGameCoreOptionsModal';
 import { InGameDiscSelectModal } from './components/InGameDiscSelectModal';
+import { InGameAchievementsModal } from './components/InGameAchievementsModal';
+import { RetroAchievementsService } from './services/retroAchievementsService';
 import { PlayerNotification } from './components/PlayerNotification';
 import { PlayerPerformanceOverlay } from './components/PlayerPerformanceOverlay';
 import { PlayerBridge } from './services/playerBridge';
+import { DosTouchControls } from './components/DosTouchControls';
+import { i18n } from '../shared/i18n';
 import { VirtualGamepad } from './components/VirtualGamepad';
 import { readVirtualControls, saveVirtualControls } from './services/virtualControlsPreference';
 
@@ -21,12 +25,36 @@ interface PlayerAppProps {
   initialData: PlayerInitialData;
 }
 
+const KEYBOARD_PASSTHROUGH_SYSTEMS = new Set([
+  'dos',
+  'amiga',
+  'c64',
+  'pc88',
+  'x1',
+  'thomson',
+  'mac',
+  'palmos',
+  'ti83',
+  'bk',
+  'galaksija',
+  'p2000',
+  'scummvm',
+  'flash',
+  'love',
+  'chailove',
+  'craft',
+  'doom',
+  'quake',
+  'quake2',
+  'ecwolf'
+]);
+
 export const PlayerApp: React.FC<PlayerAppProps> = ({ initialData }) => {
   const [supportsCheats, setSupportsCheats] = useState<boolean | undefined>(undefined);
   const [supportsSaveStates, setSupportsSaveStates] = useState<boolean | undefined>(undefined);
   const [supportsSram, setSupportsSram] = useState<boolean | undefined>(undefined);
   const [engineReady, setEngineReady] = useState(false);
-  const isRetroKit = Boolean(document.getElementById('retrokit-canvas'));
+  const isRetroKit = Boolean(document.querySelector<HTMLCanvasElement>('#retrokit-canvas, canvas[data-retrokit-canvas]'));
   const [virtualEnabled, setVirtualEnabled] = useState(
     readVirtualControls(initialData.userId)?.enabled ?? (initialData.virtualGamepad === 'true' || initialData.virtualGamepad === '1')
   );
@@ -40,7 +68,7 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({ initialData }) => {
     let booted = false;
     const attemptBoot = async () => {
       if (booted || PlayerBridge.getEngine()) return;
-      const canvas = (document.getElementById('retrokit-canvas') ||
+      const canvas = (document.querySelector<HTMLCanvasElement>('#retrokit-canvas, canvas[data-retrokit-canvas]') ||
         document.querySelector('canvas.ejs_canvas') ||
         document.querySelector('#game canvas') ||
         document.querySelector('canvas')) as HTMLCanvasElement | null;
@@ -99,6 +127,14 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({ initialData }) => {
   const netplayDisclosure = useDisclosure();
   const coreOptsDisclosure = useDisclosure();
   const discSelectDisclosure = useDisclosure();
+  const achievementsDisclosure = useDisclosure();
+  const [hasAchievements, setHasAchievements] = useState(false);
+
+  useEffect(() => {
+    return RetroAchievementsService.subscribe((s) => {
+      setHasAchievements(s.hasAchievements);
+    });
+  }, []);
 
   // Track if any modal is open to keep HUD visible
   const anyModalOpen =
@@ -108,21 +144,22 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({ initialData }) => {
     inputMapDisclosure.isOpen ||
     netplayDisclosure.isOpen ||
     coreOptsDisclosure.isOpen ||
-    discSelectDisclosure.isOpen;
+    discSelectDisclosure.isOpen ||
+    achievementsDisclosure.isOpen;
 
   useEffect(() => {
     setHasOpenModal(anyModalOpen);
     if (!anyModalOpen) {
-      const canvas = document.getElementById('retrokit-canvas') as HTMLElement | null;
+      const canvas = document.querySelector<HTMLCanvasElement>('#retrokit-canvas, canvas[data-retrokit-canvas]') as HTMLElement | null;
       if (canvas) {
         requestAnimationFrame(() => canvas.focus({ preventScroll: true }));
       }
     }
   }, [anyModalOpen, setHasOpenModal]);
 
-  // Ensure clicking/tapping anywhere on the game screen always focuses #retrokit-canvas and blurs any dock/topbar button
+  // Ensure clicking/tapping anywhere on the game screen always focuses the RetroKit canvas and blurs any dock/topbar button
   useEffect(() => {
-    const canvas = document.getElementById('retrokit-canvas') as HTMLElement | null;
+    const canvas = document.querySelector<HTMLCanvasElement>('#retrokit-canvas, canvas[data-retrokit-canvas]') as HTMLElement | null;
     if (!canvas) return;
     if (!canvas.hasAttribute('tabindex')) {
       canvas.setAttribute('tabindex', '0');
@@ -199,11 +236,22 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({ initialData }) => {
       const activeEl = document.activeElement as HTMLElement | null;
       if (activeEl && activeEl.tagName === 'BUTTON' && !activeEl.closest('[role="dialog"]')) {
         activeEl.blur();
-        const canvas = document.getElementById('retrokit-canvas') as HTMLElement | null;
+        const canvas = document.querySelector<HTMLCanvasElement>('#retrokit-canvas, canvas[data-retrokit-canvas]') as HTMLElement | null;
         canvas?.focus({ preventScroll: true });
       }
 
-      const hotkeyId = PlayerBridge.matchHotkey(e);
+      const sysTag = (ctx.initialData.platformTag || '').toLowerCase();
+      const isKeyboardPassthrough = KEYBOARD_PASSTHROUGH_SYSTEMS.has(sysTag);
+      const isPlainTypingKey =
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        (e.key.length === 1 || e.code === 'Space' || e.code === 'Backspace');
+
+      const hotkeyId =
+        isKeyboardPassthrough && isPlainTypingKey
+          ? null
+          : PlayerBridge.matchHotkey(e);
       if (hotkeyId !== null) {
         e.preventDefault();
         e.stopPropagation();
@@ -217,7 +265,9 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({ initialData }) => {
             if (ctx.initialData.itemId && ctx.initialData.userId) {
               PlayerBridge.saveState(ctx.initialData.itemId, ctx.initialData.userId, slot).then((ok) => {
                 PlayerBridge.notify({
-                  message: ok ? `Quick Saved (Slot ${slot})` : `Quick Save Failed (Slot ${slot})`,
+                  message: ok
+                    ? i18n.t('player.notifications.quickSaved', { slot })
+                    : i18n.t('player.notifications.quickSaveFailed', { slot }),
                   icon: 'save',
                   variant: ok ? 'success' : 'danger'
                 });
@@ -230,7 +280,9 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({ initialData }) => {
             if (ctx.initialData.itemId && ctx.initialData.userId) {
               PlayerBridge.loadState(ctx.initialData.itemId, ctx.initialData.userId, slot).then((ok) => {
                 PlayerBridge.notify({
-                  message: ok ? `Quick Loaded (Slot ${slot})` : `No Save in Slot ${slot}`,
+                  message: ok
+                    ? i18n.t('player.notifications.quickLoaded', { slot })
+                    : i18n.t('player.notifications.noSaveInSlot', { slot }),
                   icon: 'save',
                   variant: ok ? 'success' : 'warning'
                 });
@@ -240,7 +292,7 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({ initialData }) => {
           }
           case 26: {
             const nextSlot = PlayerBridge.cycleActiveSlot();
-            PlayerBridge.notify({ message: `Save Slot ${nextSlot}`, icon: 'save', variant: 'accent' });
+            PlayerBridge.notify({ message: i18n.t('player.notifications.saveSlot', { slot: nextSlot }), icon: 'save', variant: 'accent' });
             return;
           }
           case 27:
@@ -276,8 +328,8 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({ initialData }) => {
         }
       }
 
-      // Hotkeys that shouldn't clash with PS2 letter keys
-      if (!ctx.isPlay) {
+      // Hotkeys that shouldn't clash with PS2 or computer/DOS letter keys
+      if (!ctx.isPlay && !isKeyboardPassthrough) {
         // H or ? -> Open hotkeys tab in input mapping modal
         if ((e.key === 'h' || e.key === 'H' || e.key === '?') && !e.ctrlKey && !e.altKey && !e.metaKey) {
           e.preventDefault();
@@ -335,11 +387,18 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({ initialData }) => {
           isArSupported={isArSupported}
         />
 
-        {isRetroKit && engineReady && virtualEnabled && !anyModalOpen && (
+        {isRetroKit && engineReady && virtualEnabled && !anyModalOpen && initialData.inputScheme?.id === 'dos' && (
+          <DosTouchControls buttons={initialData.inputScheme.buttons} lefty={virtualLefty} />
+        )}
+        {isRetroKit && engineReady && virtualEnabled && !anyModalOpen && initialData.inputScheme?.id !== 'dos' && (
           <VirtualGamepad
+            key={initialData.itemId}
             buttons={initialData.inputScheme?.buttons ?? []}
             schemeId={initialData.inputScheme?.id}
             lefty={virtualLefty}
+            arcadePreferenceKey={initialData.inputScheme?.id === 'arcade'
+              ? `jellyemu:arcade:${initialData.userId ?? ''}:${initialData.itemId}`
+              : undefined}
             onOpenDiscSelect={initialData.isM3u ? discSelectDisclosure.onOpen : undefined}
           />
         )}
@@ -366,11 +425,13 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({ initialData }) => {
           supportsCheats={supportsCheats}
           supportsSaveStates={supportsSaveStates}
           supportsSram={supportsSram}
+          hasAchievements={hasAchievements}
           itemId={initialData.itemId}
           gameName={initialData.gameName}
           onOpenSaves={savesDisclosure.onOpen}
           onOpenSettings={settingsDisclosure.onOpen}
           onOpenCheats={cheatsDisclosure.onOpen}
+          onOpenAchievements={achievementsDisclosure.onOpen}
           onOpenInputMap={() => {
             setInputMapTab('p0');
             inputMapDisclosure.onOpen();
@@ -390,6 +451,14 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({ initialData }) => {
             supportsSram={supportsSram ?? true}
             isOpen={savesDisclosure.isOpen}
             onOpenChange={savesDisclosure.onOpenChange}
+          />
+        )}
+
+        {/* RetroAchievements Modal */}
+        {hasAchievements && achievementsDisclosure.isOpen && (
+          <InGameAchievementsModal
+            isOpen={achievementsDisclosure.isOpen}
+            onOpenChange={achievementsDisclosure.onOpenChange}
           />
         )}
 

@@ -22,6 +22,14 @@ import {
 import { PlayerBridge } from '../services/playerBridge';
 import { PlayerInitialData } from '../../types/player';
 import { CustomSelect } from '../../shared/CustomSelect';
+import {
+  getUiLanguagePreference,
+  LANGUAGE_LABELS,
+  setUiLanguage,
+  SUPPORTED_LANGUAGES,
+  useTranslation,
+  type SupportedLanguage
+} from '../../shared/i18n';
 
 interface InGameSettingsModalProps {
   isOpen: boolean;
@@ -34,6 +42,8 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
   onOpenChange,
   config
 }) => {
+  const { t } = useTranslation();
+  const [uiLangPref, setUiLangPref] = useState<'auto' | SupportedLanguage>(() => getUiLanguagePreference());
   const [activeTab, setActiveTab] = useState<string>('sys');
   const [statusMessage, setStatusMessage] = useState<string>('');
 
@@ -62,7 +72,6 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
   const [screenSize, setScreenSize] = useState<string>(config.scale || 'fit');
   const [rotation, setRotation] = useState<string>(String(config.videoRotation || '0'));
   const [fpsOverlay, setFpsOverlay] = useState<string>(config.showFps || '0');
-  const [isMuted, setIsMuted] = useState<boolean>(config.mute === '1' || String(config.mute) === 'true');
   const [ffRate, setFfRate] = useState<string>(config.ffrate || '3');
   const [smRate, setSmRate] = useState<string>(config.smrate || '3');
   const [autosave, setAutosave] = useState<boolean>(true);
@@ -76,7 +85,6 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
     if (live.scale) setScreenSize(live.scale);
     if (live.videoRotation !== undefined) setRotation(String(live.videoRotation));
     if (live.showFps !== undefined) setFpsOverlay(String(live.showFps));
-    setIsMuted(live.mute === '1' || String(live.mute) === 'true');
     if (live.ffrate) setFfRate(String(live.ffrate));
     if (live.smrate) setSmRate(String(live.smrate));
   }, [isOpen, config]);
@@ -120,7 +128,6 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
         scale: screenSize,
         videoRotation: rotation,
         showFps: fpsOverlay,
-        mute: isMuted ? '1' : '0',
         ffrate: ffRate,
         smrate: smRate,
         autosave: autosave ? '1' : '0',
@@ -134,7 +141,6 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
         liveCfg.scale = screenSize;
         liveCfg.videoRotation = rotation;
         liveCfg.showFps = fpsOverlay;
-        liveCfg.mute = isMuted ? '1' : '0';
         liveCfg.ffrate = ffRate;
         liveCfg.smrate = smRate;
       }
@@ -146,7 +152,6 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
       PlayerBridge.applyFpsOverlay(fpsOverlay);
       PlayerBridge.applyFastForwardRate(ffRate);
       PlayerBridge.applySlowMotionRate(smRate);
-      PlayerBridge.toggleMute(isMuted);
 
       setStatusMessage('Global settings saved & applied live');
       setTimeout(() => setStatusMessage(''), 3000);
@@ -227,9 +232,9 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
       placement="center"
       scrollBehavior="inside"
       classNames={{
-        base: 'bg-[#121216] border border-white/10 text-white shadow-2xl rounded-2xl max-w-2xl',
-        header: 'border-b border-white/10 px-6 py-4 flex items-center justify-between',
-        body: 'p-6',
+        base: 'bg-[#121216] border border-white/10 text-white shadow-2xl rounded-2xl w-[calc(100vw-1rem)] sm:w-full max-w-2xl mx-2 sm:mx-auto max-h-[85dvh]',
+        header: 'border-b border-white/10 px-4 py-3 sm:px-6 sm:py-4 flex items-center justify-between',
+        body: 'p-4 sm:p-6',
         closeButton: 'text-neutral-400 hover:text-white hover:bg-white/10 p-1.5 rounded-lg'
       }}
     >
@@ -239,7 +244,7 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
             <ModalHeader>
               <div className="flex items-center gap-2">
                 <Settings className="w-5 h-5 text-white" />
-                <h2 className="text-base font-semibold tracking-wide">Settings</h2>
+                <h2 className="text-base font-semibold tracking-wide">{t('player.settings.title')}</h2>
               </div>
             </ModalHeader>
 
@@ -326,9 +331,9 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
 
                   <div className="flex items-center justify-between p-3.5 rounded-xl bg-black/40 border border-white/10">
                     <div className="flex flex-col pr-3">
-                      <span className="text-xs font-medium text-white">Delete Cached ROM</span>
+                      <span className="text-xs font-medium text-white">{t('player.settings.deleteCachedRom')}</span>
                       <span className="text-[11px] text-neutral-400 mt-0.5">
-                        Forces re-download from server on next launch
+                        {t('player.settings.deleteCachedRomDesc')}
                       </span>
                     </div>
                     <Button
@@ -338,7 +343,7 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
                       className="h-7 px-3 text-xs bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/20 cursor-pointer"
                       startContent={<Trash2 className="w-3.5 h-3.5" />}
                     >
-                      Delete Cache
+                      {t('player.settings.deleteCache')}
                     </Button>
                   </div>
                 </div>
@@ -400,20 +405,6 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
                           size="sm"
                         />
                       </div>
-
-                      {/* Audio Mute */}
-                      <div className="flex items-center justify-between p-3 rounded-xl bg-black/30 border border-white/10 self-end h-[38px]">
-                        <span className="text-xs font-medium text-white">Default Audio Mute</span>
-                        <Switch
-                          size="sm"
-                          isSelected={isMuted}
-                          onValueChange={setIsMuted}
-                          classNames={{
-                            wrapper: 'bg-white/20 group-data-[selected=true]:bg-white',
-                            thumb: 'bg-black'
-                          }}
-                        />
-                      </div>
                     </div>
                   </div>
 
@@ -444,6 +435,24 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
                           size="sm"
                         />
                       </div>
+                    </div>
+
+                    <div className="flex flex-col gap-1.5 pt-1">
+                      <label className="text-xs text-neutral-300 font-medium">{t('player.settings.languageLabel')}</label>
+                      <CustomSelect
+                        value={uiLangPref}
+                        onChange={(val) => {
+                          const next = (val || 'auto') as 'auto' | SupportedLanguage;
+                          setUiLangPref(next);
+                          setUiLanguage(next);
+                        }}
+                        options={[
+                          { value: 'auto', label: LANGUAGE_LABELS.auto },
+                          ...SUPPORTED_LANGUAGES.map((code) => ({ value: code, label: LANGUAGE_LABELS[code] }))
+                        ]}
+                        size="sm"
+                      />
+                      <span className="text-[11px] text-neutral-400">{t('player.settings.languageDesc')}</span>
                     </div>
 
                     {/* Toggles */}
@@ -494,7 +503,6 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
                         setScreenSize('fit');
                         setRotation('0');
                         setFpsOverlay('0');
-                        setIsMuted(false);
                         setFfRate('3');
                         setSmRate('3');
                         setAutosave(true);

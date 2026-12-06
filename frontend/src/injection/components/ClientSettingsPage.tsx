@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Button,
   Spinner,
@@ -89,6 +89,12 @@ export const ClientSettingsPage: React.FC = () => {
     username: '',
     token: ''
   });
+  const [hasConnectToken, setHasConnectToken] = useState(false);
+  const [hasSavedRaCreds, setHasSavedRaCreds] = useState(false);
+  const [hasRaPassword, setHasRaPassword] = useState(false);
+  const raUsernameRef = useRef<HTMLInputElement>(null);
+  const raPasswordRef = useRef<HTMLInputElement>(null);
+  const [generatingToken, setGeneratingToken] = useState(false);
 
   const loadInitialData = async () => {
     setLoading(true);
@@ -134,10 +140,20 @@ export const ClientSettingsPage: React.FC = () => {
     setGlobalPrefs(mergedGlobal);
 
     if (rPrefs) {
+      const uname = rPrefs.username || '';
+      const tok = rPrefs.token || '';
+      const pw = (rPrefs as any).password || '';
       setRaPrefs({
-        username: rPrefs.username || '',
-        token: rPrefs.token || ''
+        username: uname,
+        token: tok,
+        password: pw
       });
+      setHasConnectToken(Boolean((rPrefs as any).raConnectToken));
+      setHasSavedRaCreds(Boolean(uname.trim() && tok.trim()));
+      setHasRaPassword(Boolean(pw));
+      if (raPasswordRef.current) {
+        raPasswordRef.current.value = pw;
+      }
     }
 
     if (userId && sysData.length > 0) {
@@ -238,8 +254,17 @@ export const ClientSettingsPage: React.FC = () => {
     setSaving(true);
     const userId = injectionService.getCurrentUserId();
     if (userId) {
-      const ok = await injectionService.saveScopedPrefs(userId, 'ra', raPrefs);
+      const pw = raPasswordRef.current?.value ?? raPrefs.password ?? '';
+      const payload: RetroAchievementsPreferences = {
+        username: raPrefs.username || '',
+        token: raPrefs.token || '',
+        password: pw
+      };
+      const ok = await injectionService.saveScopedPrefs(userId, 'ra', payload);
       if (ok) {
+        setRaPrefs(payload);
+        setHasSavedRaCreds(Boolean(payload.username?.trim() && payload.token?.trim()));
+        setHasRaPassword(Boolean(pw));
         injectionService.toast('RetroAchievements settings saved successfully!');
       } else {
         injectionService.toast('Failed to save RetroAchievements settings.');
@@ -261,6 +286,38 @@ export const ClientSettingsPage: React.FC = () => {
       message: res.message || (res.success ? 'Successfully connected to RetroAchievements!' : 'Invalid username or token')
     });
     setVerifyingRa(false);
+  };
+
+  const handleGenerateConnectToken = async () => {
+    const userId = injectionService.getCurrentUserId();
+    const username = (raPrefs.username || raUsernameRef.current?.value || '').trim();
+    const password = raPasswordRef.current?.value || '';
+
+    if (!userId) {
+      setRaVerifyStatus({ success: false, message: 'Could not determine your Jellyfin user ID. Please refresh and try again.' });
+      return;
+    }
+    if (!username) {
+      setRaVerifyStatus({ success: false, message: 'Enter your RA Username above before generating a Connect Token.' });
+      return;
+    }
+    if (!password) {
+      setRaVerifyStatus({ success: false, message: 'Enter your RA account password in the password box next to Generate Connect Token.' });
+      return;
+    }
+    setGeneratingToken(true);
+    setRaVerifyStatus(null);
+    const res = await injectionService.loginRetroAchievementsConnectToken(userId, username, password);
+    if (res.success) {
+      setHasConnectToken(true);
+      setHasRaPassword(true);
+      setRaPrefs(prev => ({ ...prev, username, password }));
+    }
+    setRaVerifyStatus({
+      success: res.success,
+      message: res.message || (res.success ? 'Connect Token generated!' : 'Failed to generate Connect Token')
+    });
+    setGeneratingToken(false);
   };
 
   const handleResetGlobal = async () => {
@@ -306,7 +363,11 @@ export const ClientSettingsPage: React.FC = () => {
     if (userId) {
       setSaving(true);
       await injectionService.deleteScopedPrefs(userId, 'ra');
-      setRaPrefs({ username: '', token: '' });
+      setRaPrefs({ username: '', token: '', password: '' });
+      setHasConnectToken(false);
+      setHasSavedRaCreds(false);
+      setHasRaPassword(false);
+      if (raPasswordRef.current) raPasswordRef.current.value = '';
       setRaVerifyStatus(null);
       injectionService.toast('RetroAchievements credentials cleared.');
       setSaving(false);
@@ -419,20 +480,6 @@ export const ClientSettingsPage: React.FC = () => {
                         value={globalPrefs.videoRotation !== undefined && globalPrefs.videoRotation !== '' ? globalPrefs.videoRotation : DEFAULT_GLOBAL_PREFS.videoRotation}
                         onChange={val => setGlobalPrefs(p => ({ ...p, videoRotation: val }))}
                         options={options.rotation || []}
-                      />
-
-                      <CustomSelect
-                        label="Default Audio Volume"
-                        value={globalPrefs.volume !== undefined && globalPrefs.volume !== '' ? globalPrefs.volume : DEFAULT_GLOBAL_PREFS.volume}
-                        onChange={val => setGlobalPrefs(p => ({ ...p, volume: val }))}
-                        options={options.volume || []}
-                      />
-
-                      <CustomSelect
-                        label="Default Audio Mute"
-                        value={globalPrefs.mute !== undefined && globalPrefs.mute !== '' ? globalPrefs.mute : DEFAULT_GLOBAL_PREFS.mute}
-                        onChange={val => setGlobalPrefs(p => ({ ...p, mute: val }))}
-                        options={options.mute || []}
                       />
 
                       <CustomSelect
@@ -640,10 +687,16 @@ export const ClientSettingsPage: React.FC = () => {
                     <div className="space-y-2">
                       <label className="text-xs font-semibold text-white">RA Username</label>
                       <input
+                        ref={raUsernameRef}
                         type="text"
+                        name="ra-username"
+                        autoComplete="off"
                         placeholder="Your RetroAchievements username"
                         value={raPrefs.username || ''}
-                        onChange={e => setRaPrefs({ ...raPrefs, username: e.target.value })}
+                        onChange={e => {
+                          setRaPrefs({ ...raPrefs, username: e.target.value });
+                          setHasSavedRaCreds(false);
+                        }}
                         className="w-full px-3.5 py-2.5 rounded-xl bg-[#16161a] border border-white/15 text-xs text-white focus:outline-none focus:border-white/50 focus:ring-1 focus:ring-white/25 transition-colors"
                       />
                     </div>
@@ -652,11 +705,68 @@ export const ClientSettingsPage: React.FC = () => {
                       <label className="text-xs font-semibold text-white">Web API Key / Token</label>
                       <input
                         type="password"
+                        name="ra-web-api-key"
+                        autoComplete="off"
                         placeholder="Found under RetroAchievements Settings -> Keys"
                         value={raPrefs.token || ''}
-                        onChange={e => setRaPrefs({ ...raPrefs, token: e.target.value })}
+                        onChange={e => {
+                          setRaPrefs({ ...raPrefs, token: e.target.value });
+                          setHasSavedRaCreds(false);
+                        }}
                         className="w-full px-3.5 py-2.5 rounded-xl bg-[#16161a] border border-white/15 text-xs text-white focus:outline-none focus:border-white/50 focus:ring-1 focus:ring-white/25 transition-colors"
                       />
+                    </div>
+                  </div>
+
+                  <div className="p-4 rounded-xl bg-[#16161a]/70 border border-white/10 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-semibold text-white">In-Game Unlock Connect Token</p>
+                        <p className="text-[11px] text-neutral-400">
+                          RetroAchievements requires a Connect Token (exchanged from your encrypted RA password) to fetch game achievement logic and award unlocks.
+                        </p>
+                      </div>
+                      <span
+                        className={`text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0 border ${
+                          hasConnectToken
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                            : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                        }`}
+                      >
+                        {hasConnectToken ? 'Token Active' : 'Not Generated'}
+                      </span>
+                    </div>
+                    <div className="space-y-2">
+                      <label className="text-xs font-semibold text-white">
+                        RA Account Password <span className="font-normal text-neutral-400">(stored encrypted for Connect Token generation &amp; refresh)</span>
+                      </label>
+                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                        <input
+                          ref={raPasswordRef}
+                          type="password"
+                          name="ra-connect-password"
+                          autoComplete="new-password"
+                          defaultValue={raPrefs.password || ''}
+                          placeholder="Enter your RetroAchievements.org login password"
+                          onChange={e => setHasRaPassword(Boolean(e.target.value))}
+                          onInput={e => setHasRaPassword(Boolean((e.target as HTMLInputElement).value))}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-[#16161a] border border-white/25 text-xs text-white focus:outline-none focus:border-white/50 focus:ring-1 focus:ring-white/25 transition-colors"
+                        />
+                        <Button
+                          size="sm"
+                          variant="flat"
+                          isDisabled={!hasSavedRaCreds || !hasRaPassword}
+                          isLoading={generatingToken}
+                          onPress={handleGenerateConnectToken}
+                          className={`text-xs font-semibold border shrink-0 h-[38px] ${
+                            !hasSavedRaCreds || !hasRaPassword
+                              ? 'bg-white/5 text-neutral-500 border-white/10 opacity-50 cursor-not-allowed'
+                              : 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border-amber-500/30 cursor-pointer'
+                          }`}
+                        >
+                          {hasConnectToken ? 'Refresh Connect Token' : 'Generate Connect Token'}
+                        </Button>
+                      </div>
                     </div>
                   </div>
 

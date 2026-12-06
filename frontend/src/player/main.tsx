@@ -2,11 +2,12 @@ import { createRoot } from 'react-dom/client';
 import { PlayerApp } from './PlayerApp';
 import { PlayerInitialData } from '../types/player';
 import { initSafeWakeLock } from '../shared/wakeLock';
+import '../shared/i18n';
 import '../index.css';
 
 initSafeWakeLock();
 
-console.log('[JellyEmu] Modern React + HeroUI Player Overlay Active');
+console.log('[JellyEmu] Injection Active');
 
 export function initPlayer() {
   const container = document.getElementById('jellyemu-player-root');
@@ -66,6 +67,7 @@ export function initPlayer() {
       customBindings: rawPlayerData.customBindings || rawConfig.customBindings || (window as any)._jeBindings || null,
       availableCores: (window as any).EJS_availableCores || [],
       screenshotsToLibrary: rawPlayerData.screenshotsToLibrary ?? rawConfig.screenshotsToLibrary ?? false,
+      clipsToLibrary: rawPlayerData.clipsToLibrary ?? rawConfig.clipsToLibrary ?? false,
       version: rawPlayerData.version || rawConfig.version
     };
 

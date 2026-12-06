@@ -161,7 +161,7 @@
     bottom: max(12px, env(safe-area-inset-bottom)) !important;
   }
 
-  body.je-touch-layout #retrokit-canvas {
+  body.je-touch-layout :is(#retrokit-canvas, canvas[data-retrokit-canvas]) {
     height: var(--je-game-area-height, 100vh) !important;
   }
 

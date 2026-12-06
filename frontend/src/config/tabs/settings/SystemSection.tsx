@@ -1,9 +1,17 @@
 import React, { useState, useEffect } from 'react';
 import { Card, CardBody, Input, Switch, Button, Tooltip } from '@heroui/react';
-import { Folder, Camera, MonitorPlay, Layers, Cpu, Edit3, ListFilter, RefreshCw } from 'lucide-react';
+import { Folder, Camera, Video, MonitorPlay, Layers, Cpu, Edit3, ListFilter, RefreshCw } from 'lucide-react';
 import { PluginConfiguration } from '../../../types/config';
 import { jellyfinApi } from '../../../shared/apiClient';
 import { CustomSelect } from '../../../shared/CustomSelect';
+import {
+  getUiLanguagePreference,
+  LANGUAGE_LABELS,
+  setUiLanguage,
+  SUPPORTED_LANGUAGES,
+  useTranslation,
+  type SupportedLanguage
+} from '../../../shared/i18n';
 
 interface SystemSectionProps {
   config: PluginConfiguration;
@@ -17,44 +25,13 @@ interface LibraryFolder {
 }
 
 export const SystemSection: React.FC<SystemSectionProps> = ({ config, onUpdate }) => {
+  const { t } = useTranslation();
+  const [uiLangPref, setUiLangPref] = useState<'auto' | SupportedLanguage>(() => getUiLanguagePreference());
   const [libraryFolders, setLibraryFolders] = useState<LibraryFolder[]>([]);
   const [loadingFolders, setLoadingFolders] = useState<boolean>(true);
   const [customGamesPathMode, setCustomGamesPathMode] = useState<boolean>(false);
   const [customScreenshotsMode, setCustomScreenshotsMode] = useState<boolean>(false);
-
-  const [redownloadingEjs, setRedownloadingEjs] = useState<boolean>(false);
-  const [redownloadMessage, setRedownloadMessage] = useState<string | null>(null);
-  const [redownloadError, setRedownloadError] = useState<boolean>(false);
-
-  const handleRedownloadEjs = async () => {
-    try {
-      setRedownloadingEjs(true);
-      setRedownloadMessage(null);
-      setRedownloadError(false);
-
-      const url = jellyfinApi.getApiUrl('jellyemu/ejs/redownload');
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...jellyfinApi.getAuthHeaders()
-        }
-      });
-      const data = await res.json();
-      if (res.ok) {
-        setRedownloadMessage(data?.message || 'Started re-downloading EmulatorJS assets in background!');
-        setRedownloadError(false);
-      } else {
-        setRedownloadMessage(data?.message || `Failed with status ${res.status}`);
-        setRedownloadError(true);
-      }
-    } catch (err: any) {
-      setRedownloadMessage(err?.message || 'Network error triggering re-download');
-      setRedownloadError(true);
-    } finally {
-      setRedownloadingEjs(false);
-    }
-  };
+  const [customClipsMode, setCustomClipsMode] = useState<boolean>(false);
 
   const fetchFolders = async () => {
     setLoadingFolders(true);
@@ -131,6 +108,20 @@ export const SystemSection: React.FC<SystemSectionProps> = ({ config, onUpdate }
   const screenshotsPathMatches =
     currentScreenshotsPath === '' || screenshotOptions.some((s) => s.path === currentScreenshotsPath);
 
+  const clipOptions = libraryFolders.map((f) => {
+    const sep = f.path.includes('\\') ? '\\' : '/';
+    const mappedPath = `${f.path}${sep}JellyEmuClips`;
+    return {
+      name: f.name,
+      path: mappedPath,
+      display: `${f.name} (${mappedPath})`
+    };
+  });
+
+  const currentClipsPath = config.ClipsFolder || '';
+  const clipsPathMatches =
+    currentClipsPath === '' || clipOptions.some((c) => c.path === currentClipsPath);
+
   return (
     <div className="space-y-6">
       <div>
@@ -139,7 +130,7 @@ export const SystemSection: React.FC<SystemSectionProps> = ({ config, onUpdate }
           System, Storage & Core Runtime
         </h3>
         <p className="text-sm text-slate-400">
-          Configure library paths, screenshot destination, UI injectors, and EmulatorJS channels.
+          Configure library paths, screenshot destination, and UI injectors.
         </p>
       </div>
 
@@ -276,6 +267,62 @@ export const SystemSection: React.FC<SystemSectionProps> = ({ config, onUpdate }
                 </p>
               )}
             </div>
+
+            {/* Gameplay Clips Folder Dropdown / Input */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-semibold text-slate-300">Gameplay Clips Destination</label>
+                <button
+                  type="button"
+                  onClick={() => setCustomClipsMode(!customClipsMode)}
+                  className="text-[11px] text-primary hover:underline flex items-center gap-1 font-medium"
+                >
+                  {customClipsMode ? (
+                    <>
+                      <ListFilter className="w-3 h-3" /> Select from libraries
+                    </>
+                  ) : (
+                    <>
+                      <Edit3 className="w-3 h-3" /> Custom text path
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {!customClipsMode && (clipOptions.length > 0 || currentClipsPath) ? (
+                <CustomSelect
+                  value={currentClipsPath}
+                  onChange={(val) => onUpdate('ClipsFolder', val)}
+                  placeholder="-- Download in browser (Default) --"
+                  options={[
+                    { value: '', label: '-- Download in browser (Default) --' },
+                    ...clipOptions.map((opt) => ({
+                      value: opt.path,
+                      label: opt.display
+                    })),
+                    ...(currentClipsPath && !clipsPathMatches
+                      ? [{ value: currentClipsPath, label: `Current: ${currentClipsPath}` }]
+                      : [])
+                  ]}
+                  size="sm"
+                />
+              ) : (
+                <Input
+                  size="sm"
+                  placeholder="e.g. D:\Jellyfin\Clips"
+                  value={config.ClipsFolder || ''}
+                  onValueChange={(val) => onUpdate('ClipsFolder', val)}
+                  description="When empty, recorded gameplay clips download directly in browser."
+                  startContent={<Video className="w-4 h-4 text-slate-400" />}
+                  variant="bordered"
+                />
+              )}
+              {!customClipsMode && (
+                <p className="text-[11px] text-slate-400">
+                  When empty or default, recorded gameplay clips are downloaded through browser.
+                </p>
+              )}
+            </div>
           </CardBody>
         </Card>
 
@@ -287,45 +334,22 @@ export const SystemSection: React.FC<SystemSectionProps> = ({ config, onUpdate }
               Runtime & UI Options
             </h4>
 
-            {/* EmulatorJS Core Channel Dropdown */}
-            <div className="space-y-2">
-              <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-slate-300 block">EmulatorJS Core Channel</label>
-                <CustomSelect
-                  value={config.EjsChannel || 'stable'}
-                  onChange={(val) => onUpdate('EjsChannel', val as any)}
-                  options={[
-                    { value: 'stable', label: 'Stable (Recommended)' },
-                    { value: 'latest', label: 'Latest' },
-                    { value: 'nightly', label: 'Nightly (Experimental)' }
-                  ]}
-                  size="sm"
-                />
-                <p className="text-[11px] text-slate-400">Select release channel for WASM emulation cores.</p>
-              </div>
-
-              <div className="pt-1 flex flex-col sm:flex-row sm:items-center gap-2.5">
-                <Button
-                  size="sm"
-                  variant="flat"
-                  color="primary"
-                  startContent={<RefreshCw className={`w-3.5 h-3.5 ${redownloadingEjs ? 'animate-spin' : ''}`} />}
-                  isLoading={redownloadingEjs}
-                  onPress={handleRedownloadEjs}
-                  className="font-semibold text-xs"
-                >
-                  Force Re-download EmulatorJS Assets
-                </Button>
-                {redownloadMessage && (
-                  <span
-                    className={`text-[11px] font-medium animate-in fade-in duration-200 ${
-                      redownloadError ? 'text-danger-400' : 'text-success-400'
-                    }`}
-                  >
-                    {redownloadMessage}
-                  </span>
-                )}
-              </div>
+            <div className="space-y-1.5 pb-1">
+              <label className="text-xs font-semibold text-slate-300 block">{t('config.settings.languageTitle')}</label>
+              <CustomSelect
+                value={uiLangPref}
+                onChange={(val) => {
+                  const next = (val || 'auto') as 'auto' | SupportedLanguage;
+                  setUiLangPref(next);
+                  setUiLanguage(next);
+                }}
+                options={[
+                  { value: 'auto', label: LANGUAGE_LABELS.auto },
+                  ...SUPPORTED_LANGUAGES.map((code) => ({ value: code, label: LANGUAGE_LABELS[code] }))
+                ]}
+                size="sm"
+              />
+              <p className="text-[11px] text-slate-400">{t('config.settings.languageDesc')}</p>
             </div>
 
             <div className="space-y-3 pt-2">
@@ -362,6 +386,25 @@ export const SystemSection: React.FC<SystemSectionProps> = ({ config, onUpdate }
                   isSelected={!!config.UseLoomInjector}
                   onValueChange={(val) => onUpdate('UseLoomInjector', val)}
                   aria-label="Toggle Loom injector mode"
+                />
+              </div>
+
+              <div className="flex items-center justify-between p-3 rounded-xl bg-white/[0.03] border border-white/5">
+                <div className="flex items-center gap-2">
+                  <ListFilter className="w-4 h-4 text-warning" />
+                  <div>
+                    <span className="text-xs font-semibold text-white">Exclude Unsupported Platforms</span>
+                    <p className="text-[11px] text-slate-400">
+                      Skip systems without online emulation support (e.g. Switch, GameCube, Wii, PS3, Xbox, Windows) during library scans. Re-scan your library after changing.
+                    </p>
+                  </div>
+                </div>
+                <Switch
+                  size="sm"
+                  color="warning"
+                  isSelected={!!config.ExcludeUnsupportedPlatforms}
+                  onValueChange={(val) => onUpdate('ExcludeUnsupportedPlatforms', val)}
+                  aria-label="Toggle exclude unsupported platforms"
                 />
               </div>
             </div>

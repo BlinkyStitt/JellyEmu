@@ -75,6 +75,7 @@ export interface SystemUserPreferences {
 export interface RetroAchievementsPreferences {
   username?: string;
   token?: string;
+  password?: string;
 }
 
 export interface SystemCoreInfo {
@@ -101,4 +102,5 @@ export interface GameGuideData {
   manualUrl?: string | null;
   mapUrl?: string | null;
   guideUrl?: string | null;
+  videoUrl?: string | null;
 }

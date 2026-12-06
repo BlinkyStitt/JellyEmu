@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
+using System.Security.Claims;
 using System.Threading.Tasks;
 using JellyEmu.Controllers;
 using JellyEmu.Services;
@@ -13,6 +14,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Xunit;
+using JellyfinUser = Jellyfin.Database.Implementations.Entities.User;
 
 namespace JellyEmu.Tests
 {
@@ -32,6 +34,9 @@ namespace JellyEmu.Tests
             var platformResolver = new PlatformResolver(NullLogger<PlatformResolver>.Instance);
             var fileService = new JellyEmuFileService(libraryManagerMock.Object, appPathsMock.Object, NullLogger<JellyEmuFileService>.Instance);
 
+            var userManagerMock = new Mock<IUserManager>();
+            userManagerMock.Setup(u => u.GetUserById(TestUser.Id)).Returns(TestUser);
+
             var controller = new JellyEmuRomController(
                 libraryManagerMock.Object,
                 appPathsMock.Object,
@@ -40,14 +45,31 @@ namespace JellyEmu.Tests
                 null!,
                 httpClientFactoryMock.Object,
                 platformResolver,
-                fileService);
+                fileService,
+                userManagerMock.Object);
 
             controller.ControllerContext = new ControllerContext
             {
-                HttpContext = new DefaultHttpContext()
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity(
+                        new[] { new Claim("Jellyfin-UserId", TestUser.Id.ToString()) }, "Test"))
+                }
             };
 
             return (controller, libraryManagerMock, tempDir);
+        }
+
+        private static readonly JellyfinUser TestUser = new JellyfinUser("player", "default", "default");
+
+        /// <summary>A JellyEmu-tagged Book visible to <see cref="TestUser"/> unless <paramref name="visible"/> is false.</summary>
+        private static Mock<Book> RomItem(string path, bool visible = true, string[]? tags = null)
+        {
+            var mock = new Mock<Book>();
+            mock.Setup(i => i.Path).Returns(path);
+            mock.Setup(i => i.IsVisible(It.IsAny<JellyfinUser>(), It.IsAny<bool>())).Returns(visible);
+            mock.Object.Tags = tags ?? new[] { "JellyEmu", "Game" };
+            return mock;
         }
 
         [Fact]
@@ -63,8 +85,7 @@ namespace JellyEmu.Tests
                 await File.WriteAllBytesAsync(zipPath, new byte[] { 0x50, 0x4B, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
 
                 var itemId = Guid.NewGuid();
-                var mockItem = new Mock<BaseItem>();
-                mockItem.Setup(i => i.Path).Returns(gameDir);
+                var mockItem = RomItem(gameDir);
                 libraryManagerMock.Setup(l => l.GetItemById(itemId)).Returns(mockItem.Object);
 
                 var result = await controller.Rom(itemId.ToString("N"));
@@ -99,8 +120,7 @@ namespace JellyEmu.Tests
                 await File.WriteAllTextAsync(datPath, "MOCK_DATA");
 
                 var itemId = Guid.NewGuid();
-                var mockItem = new Mock<BaseItem>();
-                mockItem.Setup(i => i.Path).Returns(gameDir);
+                var mockItem = RomItem(gameDir);
                 libraryManagerMock.Setup(l => l.GetItemById(itemId)).Returns(mockItem.Object);
 
                 var result = await controller.Rom(itemId.ToString("N"));
@@ -137,8 +157,7 @@ namespace JellyEmu.Tests
                 await File.WriteAllBytesAsync(romPath, image);
 
                 var itemId = Guid.NewGuid();
-                var mockItem = new Mock<BaseItem>();
-                mockItem.Setup(i => i.Path).Returns(romPath);
+                var mockItem = RomItem(romPath);
                 libraryManagerMock.Setup(l => l.GetItemById(itemId)).Returns(mockItem.Object);
 
                 var result = await controller.Rom(itemId.ToString("N"));
@@ -179,6 +198,246 @@ namespace JellyEmu.Tests
                 var result = await controller.DownloadZip(missingId.ToString("N"));
 
                 Assert.IsType<NotFoundResult>(result);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, true);
+                }
+            }
+        }
+
+        [Theory]
+        [InlineData("hidden")]   // user lacks library access / parental block
+        [InlineData("nonrom")]   // untagged non-ROM item (e.g. an ebook)
+        [InlineData("anonymous")]
+        public async Task Rom_And_DownloadZip_ReturnNotFound_WhenNotAccessible(string scenario)
+        {
+            var (controller, libraryManagerMock, tempDir) = CreateController();
+            try
+            {
+                string itemPath;
+                if (scenario == "nonrom")
+                {
+                    var bookDir = Path.Combine(tempDir, "Book");
+                    Directory.CreateDirectory(bookDir);
+                    await File.WriteAllTextAsync(Path.Combine(bookDir, "novel.epub"), "EPUB");
+                    itemPath = bookDir;
+                }
+                else
+                {
+                    var gameDir = Path.Combine(tempDir, "Secret");
+                    Directory.CreateDirectory(gameDir);
+                    await File.WriteAllTextAsync(Path.Combine(gameDir, "a.bin"), "A");
+                    await File.WriteAllTextAsync(Path.Combine(gameDir, "b.bin"), "B");
+                    itemPath = gameDir;
+                }
+
+                var itemId = Guid.NewGuid();
+                var mockItem = RomItem(itemPath,
+                    visible: scenario != "hidden",
+                    tags: scenario == "nonrom" ? new[] { "Book" } : null);
+                libraryManagerMock.Setup(l => l.GetItemById(itemId)).Returns(mockItem.Object);
+                if (scenario == "anonymous")
+                {
+                    controller.ControllerContext.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity());
+                }
+
+                Assert.IsType<NotFoundResult>(await controller.Rom(itemId.ToString("N")));
+                Assert.IsType<NotFoundResult>(await controller.DownloadZip(itemId.ToString("N")));
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, true);
+                }
+            }
+        }
+
+        [Fact]
+        public async Task Rom_ServesUntaggedValidRomFile()
+        {
+            var (controller, libraryManagerMock, tempDir) = CreateController();
+            try
+            {
+                var romPath = Path.Combine(tempDir, "Pokemon - Yellow Version (UE, USA, SPAIN) [C][!].gbc");
+                await File.WriteAllBytesAsync(romPath, new byte[] { 0x00, 0xC3, 0x50, 0x01 });
+
+                var itemId = Guid.NewGuid();
+                var mockItem = RomItem(romPath, tags: Array.Empty<string>());
+                libraryManagerMock.Setup(l => l.GetItemById(itemId)).Returns(mockItem.Object);
+
+                var result = await controller.Rom(
+                    itemId.ToString("N"),
+                    filename: "Pokemon - Yellow Version (UE, USA, SPAIN) [C][!].gbc",
+                    userId: TestUser.Id.ToString("N"));
+
+                var fileResult = Assert.IsType<FileStreamResult>(result);
+                fileResult.FileStream.Dispose();
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, true);
+                }
+            }
+        }
+
+        [Theory]
+        [InlineData("Pokemon - Yellow Version (UE, USA, SPAIN) [C][!].gbc", null, null)]
+        [InlineData("Pokemon - Yellow Version (UE, USA, SPAIN) [C][!].gbc", "Pokemon - Yellow Version (UE, USA, SPAIN) [C][!].gbc", "8166b20067d24d628beed2989d28b063")]
+        [InlineData("Super Mario 64 (USA).z64", null, "8166b20067d24d628beed2989d28b063")]
+        [InlineData("Celeste.p8", "03c098d9da3ceaf1fdc67fa509ed8e91.p8", null)]
+        [InlineData("Celeste.p8.png", "03c098d9da3ceaf1fdc67fa509ed8e91.p8.png", null)]
+        public async Task Rom_ServesAllUrlConstructions(string diskFilename, string? routeFilename, string? queryUserId)
+        {
+            var (controller, libraryManagerMock, tempDir) = CreateController();
+            try
+            {
+                var romPath = Path.Combine(tempDir, diskFilename);
+                await File.WriteAllBytesAsync(romPath, new byte[] { 0x01, 0x02, 0x03, 0x04 });
+
+                var itemId = Guid.NewGuid();
+                var mockItem = RomItem(romPath, tags: Array.Empty<string>());
+                libraryManagerMock.Setup(l => l.GetItemById(itemId)).Returns(mockItem.Object);
+
+                var result = await controller.Rom(itemId.ToString("N"), routeFilename, queryUserId);
+
+                var fileResult = Assert.IsType<FileStreamResult>(result);
+                Assert.True(fileResult.EnableRangeProcessing);
+                Assert.Contains(diskFilename, controller.Response.Headers["Content-Disposition"].ToString());
+                fileResult.FileStream.Dispose();
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, true);
+                }
+            }
+        }
+
+        [Fact]
+        public async Task ListRomFiles_And_GetRomCompanionFile_ConstructAndServeEncodedFileUrlsWithPathBase()
+        {
+            var (controller, libraryManagerMock, tempDir) = CreateController();
+            try
+            {
+                controller.ControllerContext.HttpContext.Request.PathBase = new PathString("/jellyfin");
+
+                var gameDir = Path.Combine(tempDir, "Game");
+                var discDir = Path.Combine(gameDir, "Disc 1");
+                Directory.CreateDirectory(discDir);
+                var cuePath = Path.Combine(gameDir, "My Game (USA).cue");
+                var binPath = Path.Combine(discDir, "Track 01 [Rev A].bin");
+                await File.WriteAllTextAsync(cuePath, "FILE \"Disc 1/Track 01 [Rev A].bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n");
+                await File.WriteAllBytesAsync(binPath, new byte[] { 0xAA, 0xBB });
+
+                var itemId = Guid.NewGuid();
+                var itemIdStr = itemId.ToString("N");
+                var mockItem = RomItem(cuePath, tags: Array.Empty<string>());
+                mockItem.Object.Id = itemId;
+                libraryManagerMock.Setup(l => l.GetItemById(itemId)).Returns(mockItem.Object);
+
+                var listResult = Assert.IsType<OkObjectResult>(controller.ListRomFiles(itemIdStr, TestUser.Id.ToString("N")));
+                var json = System.Text.Json.JsonSerializer.Serialize(listResult.Value);
+                Assert.Contains($"/jellyfin/jellyemu/rom/{itemIdStr}/file/My%20Game%20%28USA%29.cue", json);
+                Assert.Contains($"/jellyfin/jellyemu/rom/{itemIdStr}/file/Disc%201/Track%2001%20%5BRev%20A%5D.bin", json);
+
+                var fileResult = Assert.IsType<FileStreamResult>(
+                    controller.GetRomCompanionFile(itemIdStr, "Disc%201/Track%2001%20%5BRev%20A%5D.bin", TestUser.Id.ToString("N")));
+                fileResult.FileStream.Dispose();
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, true);
+                }
+            }
+        }
+
+        [Fact]
+        public void AllRomEndpoints_RequireAuthorizationAttribute()
+        {
+            var controllerType = typeof(JellyEmuRomController);
+            foreach (var methodName in new[]
+            {
+                nameof(JellyEmuRomController.Rom),
+                nameof(JellyEmuRomController.ListRomFiles),
+                nameof(JellyEmuRomController.GetRomCompanionFile),
+                nameof(JellyEmuRomController.DownloadZip),
+            })
+            {
+                var method = controllerType.GetMethod(methodName);
+                Assert.NotNull(method);
+                var hasAuthorize = Attribute.IsDefined(method!, typeof(Microsoft.AspNetCore.Authorization.AuthorizeAttribute));
+                Assert.True(hasAuthorize, $"{methodName} must have [Authorize]");
+            }
+        }
+
+        [Theory]
+        [InlineData("anonymous")]
+        [InlineData("hidden_with_spoofed_userId")]
+        public async Task AllRomEndpoints_EnforceUserAuthorization(string scenario)
+        {
+            var (controller, libraryManagerMock, tempDir) = CreateController();
+            try
+            {
+                var gameDir = Path.Combine(tempDir, "Game");
+                Directory.CreateDirectory(gameDir);
+                var romPath = Path.Combine(gameDir, "game.gba");
+                await File.WriteAllBytesAsync(romPath, new byte[] { 0x01, 0x02 });
+
+                var itemId = Guid.NewGuid();
+                var visible = scenario != "hidden_with_spoofed_userId";
+                var mockItem = RomItem(romPath, visible: visible, tags: new[] { "JellyEmu" });
+                mockItem.Object.Id = itemId;
+                libraryManagerMock.Setup(l => l.GetItemById(itemId)).Returns(mockItem.Object);
+
+                if (scenario == "anonymous")
+                {
+                    controller.ControllerContext.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity());
+                }
+
+                var otherUserId = Guid.NewGuid().ToString("N");
+                var idStr = itemId.ToString("N");
+
+                Assert.IsType<NotFoundResult>(await controller.Rom(idStr, "game.gba", otherUserId));
+                Assert.IsType<NotFoundResult>(controller.ListRomFiles(idStr, otherUserId));
+                Assert.IsType<NotFoundResult>(controller.GetRomCompanionFile(idStr, "game.gba", otherUserId));
+                Assert.IsType<NotFoundResult>(await controller.DownloadZip(idStr));
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, true);
+                }
+            }
+        }
+
+        [Fact]
+        public async Task Rom_AcceptsNameIdentifierClaimFallback()
+        {
+            var (controller, libraryManagerMock, tempDir) = CreateController();
+            try
+            {
+                var romPath = Path.Combine(tempDir, "game.nes");
+                await File.WriteAllBytesAsync(romPath, new byte[] { 0x4E, 0x45, 0x53, 0x1A });
+
+                var itemId = Guid.NewGuid();
+                var mockItem = RomItem(romPath, tags: Array.Empty<string>());
+                libraryManagerMock.Setup(l => l.GetItemById(itemId)).Returns(mockItem.Object);
+
+                controller.ControllerContext.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(
+                    new[] { new Claim(ClaimTypes.NameIdentifier, TestUser.Id.ToString()) }, "Test"));
+
+                var fileResult = Assert.IsType<FileStreamResult>(await controller.Rom(itemId.ToString("N")));
+                fileResult.FileStream.Dispose();
             }
             finally
             {
