@@ -36,6 +36,7 @@ jobs:
               echo 'Security check did not pass.' >&2
               exit 1
             fi
+            printf "Waiting for security checks (%s/90).\n" "$attempt"
             sleep 10
           done
           echo 'Security checks did not finish.' >&2
