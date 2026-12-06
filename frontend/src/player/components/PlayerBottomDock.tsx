@@ -27,7 +27,8 @@ import {
   Maximize2,
   Minimize2,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  ArrowLeft
 } from 'lucide-react';
 import { PlayerBridge } from '../services/playerBridge';
 
@@ -146,7 +147,14 @@ export const PlayerBottomDock: React.FC<PlayerBottomDockProps> = ({
             : 'translate-y-16 opacity-0 pointer-events-none'
         }`}
       >
-        <div className="flex items-center gap-1.5 p-1.5 rounded-2xl bg-black/90 backdrop-blur-md border border-white/10 shadow-2xl text-white">
+        <div className="flex max-w-[calc(100vw-1rem)] items-center gap-1.5 overflow-x-auto p-1.5 rounded-2xl bg-black/90 backdrop-blur-md border border-white/10 shadow-2xl text-white">
+          <Tooltip content="Back to Jellyfin" placement="top">
+            <Button isIconOnly size="sm" variant="light" aria-label="Back to Jellyfin"
+              onPress={() => PlayerBridge.exit()}
+              className="w-9 h-9 min-w-9 shrink-0 text-neutral-300 hover:text-white hover:bg-white/10 rounded-xl">
+              <ArrowLeft className="w-4 h-4" />
+            </Button>
+          </Tooltip>
           {/* Play / Pause Toggle */}
           <Tooltip content={isPaused ? 'Resume' : 'Pause'} placement="top">
             <Button

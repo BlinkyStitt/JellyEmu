@@ -79,6 +79,7 @@ export function VirtualGamepad({ buttons, schemeId, lefty, onOpenDiscSelect }: {
   onOpenDiscSelect?: () => void;
 }) {
   const active = useRef(new Map<number, number>());
+  const pendingRelease = useRef(new Map<number, number>());
   const gamepad = useRef<HTMLDivElement>(null);
   const [pressed, setPressed] = useState<ReadonlySet<number>>(new Set());
 
@@ -103,7 +104,9 @@ export function VirtualGamepad({ buttons, schemeId, lefty, onOpenDiscSelect }: {
 
   useEffect(() => {
     const releaseAll = () => {
-      const held = new Set(active.current.values());
+      const held = new Set([...active.current.values(), ...pendingRelease.current.keys()]);
+      for (const timer of pendingRelease.current.values()) window.clearTimeout(timer);
+      pendingRelease.current.clear();
       active.current.clear();
       for (const id of held) PlayerBridge.sendVirtualInput(id, false, new Set());
       if (held.size > 0) setPressed(new Set());
@@ -124,7 +127,12 @@ export function VirtualGamepad({ buttons, schemeId, lefty, onOpenDiscSelect }: {
     if (event.button !== 0 || active.current.has(event.pointerId)) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
-    const held = new Set(active.current.values());
+    const held = new Set([...active.current.values(), ...pendingRelease.current.keys()]);
+    const pending = pendingRelease.current.get(id);
+    if (pending !== undefined) {
+      window.clearTimeout(pending);
+      pendingRelease.current.delete(id);
+    }
     active.current.set(event.pointerId, id);
     if (!held.has(id)) {
       held.add(id);
@@ -137,11 +145,17 @@ export function VirtualGamepad({ buttons, schemeId, lefty, onOpenDiscSelect }: {
     const id = active.current.get(event.pointerId);
     if (id === undefined) return;
     active.current.delete(event.pointerId);
-    const held = new Set(active.current.values());
-    if (!held.has(id)) {
-      setPressed(held);
-      PlayerBridge.sendVirtualInput(id, false, held);
-    }
+    if ([...active.current.values()].includes(id)) return;
+    const finish = () => {
+      pendingRelease.current.delete(id);
+      const held = new Set([...active.current.values(), ...pendingRelease.current.keys()]);
+      if (!held.has(id)) {
+        setPressed(held);
+        PlayerBridge.sendVirtualInput(id, false, held);
+      }
+    };
+    if (event.type === 'pointerup') pendingRelease.current.set(id, window.setTimeout(finish, 80));
+    else finish();
   };
 
   const renderButton = (button: InputButtonDefinition, style: string, text?: string) => {
