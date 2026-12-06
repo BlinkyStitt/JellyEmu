@@ -334,8 +334,12 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({ initialData }) => {
           isArSupported={isArSupported}
         />
 
-        {isRetroKit && engineReady && virtualEnabled && !isPlay && !anyModalOpen && (
-          <VirtualGamepad buttons={initialData.inputScheme?.buttons ?? []} lefty={virtualLefty} />
+        {isRetroKit && engineReady && virtualEnabled && !anyModalOpen && (
+          <VirtualGamepad
+            buttons={initialData.inputScheme?.buttons ?? []}
+            schemeId={initialData.inputScheme?.id}
+            lefty={virtualLefty}
+          />
         )}
 
         {/* Bottom Dock */}
@@ -412,6 +416,7 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({ initialData }) => {
             isOpen={inputMapDisclosure.isOpen}
             onOpenChange={inputMapDisclosure.onOpenChange}
             initialTab={inputMapTab}
+            isRetroKit={isRetroKit}
             virtualEnabled={virtualEnabled}
             virtualLefty={virtualLefty}
             onVirtualControlsChange={(enabled, lefty) => {
