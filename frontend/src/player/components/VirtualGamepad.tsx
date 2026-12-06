@@ -31,7 +31,6 @@ const layouts: Partial<Record<string, Layout>> = {
   gb: { faces: twoButtons, center: [startSelect], angled: true },
   gba: { faces: twoButtons, center: [startSelect], shoulders, angled: true },
   snes: { faces: diamond, center: [startSelect], shoulders },
-  psx: { faces: diamond, center: [startSelect], shoulders: [[10, 12, 14], [11, 13, 15]], sticks: ['left', 'right'] },
   n64: { faces: [[1, 0]], center: [[12, 3]], shoulders, sticks: ['left'], cPad: true },
   segaSaturn: { faces: [[9, 10, 11], [1, 0, 8]], center: [[3]], shoulders: [[12], [13]] }
 };
@@ -65,6 +64,13 @@ function PadSurface({ color }: { color: string }) {
     </>
   );
 }
+
+const playStationFaces = [
+  [9, '△', 'col-start-2 row-start-1 text-emerald-200'],
+  [1, '□', 'col-start-1 row-start-2 text-pink-200'],
+  [8, '○', 'col-start-3 row-start-2 text-rose-200'],
+  [0, '×', 'col-start-2 row-start-3 text-blue-200']
+] as const;
 
 export function VirtualGamepad({ buttons, schemeId, lefty, onOpenDiscSelect }: {
   buttons: InputButtonDefinition[];
@@ -154,8 +160,7 @@ export function VirtualGamepad({ buttons, schemeId, lefty, onOpenDiscSelect }: {
     ...(layout?.cPad ? cDirections.map(([id]) => id) : [])
   ]);
   const otherButtons = actions.filter((button) => !arrangedIds.has(button.id));
-  const selectDisc = schemeId === 'psx' ? onOpenDiscSelect : undefined;
-  const hasCenter = centerRows.length > 0 || sticks.length > 0 || Boolean(selectDisc);
+  const hasCenter = centerRows.length > 0 || sticks.length > 0;
   const coloredFaces = schemeId === 'nes' || schemeId === 'gb' || schemeId === 'gba';
   const sideClass = `row-start-1 flex flex-col items-center justify-end gap-1 ${layout?.shoulders ? 'self-stretch' : ''}`;
 
@@ -166,6 +171,58 @@ export function VirtualGamepad({ buttons, schemeId, lefty, onOpenDiscSelect }: {
       ))}
     </div>
   );
+
+  const renderAction = (id: number, style: string, text?: string) => {
+    const button = actionsById.get(id);
+    return button ? renderButton(button, style, text) : null;
+  };
+
+  if (schemeId === 'psx' || schemeId === 'ps2') {
+    const shoulderStyle = 'rounded-lg border border-white/40 bg-black/70 text-xs active:bg-white/30';
+    const centerStyle = 'rounded-full border border-white/40 bg-black/70 px-2 text-[10px] active:bg-white/30';
+
+    return (
+      <div role="group" aria-label="Virtual gamepad" className="je-ps-gamepad font-semibold" data-left-handed={lefty}>
+        <div className="je-ps-top">
+          <div className="je-ps-left-shoulders flex gap-1" role="group" aria-label="Left shoulders">
+            {renderAction(12, shoulderStyle)}
+            {renderAction(10, shoulderStyle)}
+          </div>
+          <div className="je-ps-center flex justify-center gap-1">
+            {renderAction(2, centerStyle)}
+            {renderAction(3, centerStyle)}
+          </div>
+          <div className="je-ps-right-shoulders flex gap-1" role="group" aria-label="Right shoulders">
+            {renderAction(11, shoulderStyle)}
+            {renderAction(13, shoulderStyle)}
+          </div>
+        </div>
+
+        <div className="je-ps-controls">
+          <div className="je-ps-dpad grid grid-cols-3 grid-rows-3" role="group" aria-label="Directional pad">
+            {dpad.map((button) => renderButton(button, 'rounded-md border border-white/40 bg-black/70 text-lg active:bg-white/30'))}
+          </div>
+          <div className="je-ps-faces grid grid-cols-3 grid-rows-3" role="group" aria-label="Action buttons">
+            {playStationFaces.map(([id, symbol, position]) => renderAction(id, `rounded-full border border-white/40 bg-black/70 text-xl active:bg-white/30 ${position}`, symbol))}
+          </div>
+          <div className="je-ps-sticks flex justify-center gap-3">
+            {actionsById.has(16) && <VirtualStick side="left" clickId={actionsById.has(14) ? 14 : undefined} />}
+            {schemeId === 'psx' && onOpenDiscSelect && (
+              <button
+                type="button"
+                aria-label="Select Disc"
+                className={`pointer-events-auto min-h-11 min-w-11 self-center text-white ${pillStyle}`}
+                onClick={onOpenDiscSelect}
+              >
+                DISC
+              </button>
+            )}
+            {actionsById.has(20) && <VirtualStick side="right" clickId={actionsById.has(15) ? 15 : undefined} />}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -194,23 +251,13 @@ export function VirtualGamepad({ buttons, schemeId, lefty, onOpenDiscSelect }: {
               {sticks.map((side) => <VirtualStick key={side} side={side} />)}
             </div>
           )}
-          {centerRows.map((row, index) => (
+          {centerRows.map((row) => (
             <div key={row[0].id} className="flex gap-2 whitespace-nowrap">
               {row.map((button) => renderButton(
                 button,
                 pillStyle,
                 schemeId === 'nes' && button.id === 11 ? 'EJECT / INSERT' : undefined
               ))}
-              {index === 0 && selectDisc && (
-                <button
-                  type="button"
-                  aria-label="Select Disc"
-                  className={`pointer-events-auto min-h-11 min-w-11 font-semibold text-white ${pillStyle} active:bg-zinc-600`}
-                  onClick={selectDisc}
-                >
-                  DISC
-                </button>
-              )}
             </div>
           ))}
         </div>
@@ -248,8 +295,7 @@ export function VirtualGamepad({ buttons, schemeId, lefty, onOpenDiscSelect }: {
                 if (!button) return [];
                 const style = coloredFaces ? handheldFaceStyle : defaultFaceStyle;
                 const position = layout.angled && index === 0 ? 'mt-3' : '';
-                const label = schemeId === 'psx' ? button.label.split(' ')[0] : undefined;
-                return renderButton(button, `${style} ${position}`, label);
+                return renderButton(button, `${style} ${position}`);
               })}
             </div>
           ))}

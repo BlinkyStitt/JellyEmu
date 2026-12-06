@@ -287,8 +287,19 @@ export class PlayerBridge {
       }
     }
 
-    // Load Game via RetroKit
-    await this.emu.load(primaryRomUrl, {
+    // Keep PS2 disc images as blobs so RetroKit can read slices without copying the whole disc into an ArrayBuffer.
+    const utils = (window as Window & {
+      JellyEmu?: {
+        downloadGame?: (url: string, headers: Record<string, string>, type: 'blob' | 'arraybuffer') => Promise<Blob | ArrayBuffer>;
+      };
+    }).JellyEmu;
+    const rom = utils?.downloadGame
+      ? await utils.downloadGame(primaryRomUrl, this.getAuthHeaders(), config.core === 'play' ? 'blob' : 'arraybuffer')
+      : primaryRomUrl;
+    const loaderStatus = document.getElementById('je-loader-status');
+    if (loaderStatus) loaderStatus.textContent = 'Starting emulator…';
+
+    await this.emu.load(rom, {
       core: config.core,
       system: config.platformTag,
       platformTag: config.platformTag,

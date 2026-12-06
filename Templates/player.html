@@ -70,7 +70,11 @@
         </div>
         <div id="je-loader-title">{{ game_name }}</div>
         <div id="je-loader-system">{{ platform_tag }}</div>
-        <div id="je-loader-status">Initializing RetroKit Engine…</div>
+        <div id="je-loader-status" role="status">Initializing RetroKit Engine…</div>
+        <div id="je-loader-transfer" hidden>
+            <progress aria-label="Game download"></progress>
+            <div id="je-loader-transfer-details"></div>
+        </div>
     </div>
 
     <!-- RetroKit Canvas Mount -->
