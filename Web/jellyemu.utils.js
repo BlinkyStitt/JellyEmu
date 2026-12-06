@@ -9,6 +9,93 @@
     global.JellyEmu = global.JellyEmu || {};
     var JE = global.JellyEmu;
 
+    function formatGameSize(bytes) {
+        if (bytes >= 1e9) return (bytes / 1e9).toFixed(2) + ' GB';
+        if (bytes >= 1e6) return (bytes / 1e6).toFixed(1) + ' MB';
+        return Math.ceil(bytes / 1e3) + ' KB';
+    }
+
+    JE.downloadGame = async function (url, headers, responseType) {
+        const status = document.getElementById('je-loader-status');
+        const transfer = document.getElementById('je-loader-transfer');
+        const bar = transfer?.querySelector('progress');
+        const details = document.getElementById('je-loader-transfer-details');
+        if (status) status.textContent = 'Downloading game…';
+        if (transfer) transfer.hidden = false;
+        bar?.removeAttribute('value');
+        if (details) details.textContent = 'Waiting for data…';
+
+        let lastProgress = performance.now();
+        let sampleTime = lastProgress;
+        let sampleBytes = 0;
+        let bytesPerSecond = 0;
+        const idleTimer = setInterval(() => {
+            if (details && performance.now() - lastProgress >= 8000) {
+                details.textContent = 'Waiting for data…';
+                bytesPerSecond = 0;
+            }
+        }, 1000);
+
+        try {
+            return await new Promise((resolve, reject) => {
+                const request = new XMLHttpRequest();
+                request.open('GET', url);
+                request.responseType = responseType;
+                for (const [name, value] of Object.entries(headers)) {
+                    request.setRequestHeader(name, value);
+                }
+
+                request.onprogress = ({ loaded, total, lengthComputable }) => {
+                    if (loaded <= sampleBytes) return;
+                    lastProgress = performance.now();
+                    const elapsed = (lastProgress - sampleTime) / 1000;
+                    if (elapsed < 1 && sampleBytes !== 0) return;
+                    if (elapsed >= 1 && sampleBytes > 0 && elapsed < 8) {
+                        bytesPerSecond = (loaded - sampleBytes) / elapsed;
+                    }
+                    sampleTime = lastProgress;
+                    sampleBytes = loaded;
+
+                    if (!lengthComputable || total <= 0 || loaded > total) {
+                        bar?.removeAttribute('value');
+                        if (details) details.textContent = formatGameSize(loaded) + ' downloaded';
+                        return;
+                    }
+
+                    if (bar) {
+                        bar.max = total;
+                        bar.value = loaded;
+                    }
+                    if (details) {
+                        const percent = Math.floor(100 * loaded / total);
+                        const seconds = Math.ceil((total - loaded) / bytesPerSecond);
+                        let eta = '';
+                        if (Number.isFinite(seconds) && seconds > 0) {
+                            const minutes = Math.floor(seconds / 60);
+                            const remaining = minutes ? minutes + 'm ' + (seconds % 60) + 's' : seconds + 's';
+                            eta = ' · About ' + remaining + ' left';
+                        }
+                        details.textContent = percent + '% · ' + formatGameSize(loaded) + ' of ' + formatGameSize(total) + eta;
+                    }
+                };
+
+                request.onload = () => {
+                    if (request.status < 200 || request.status >= 300 || request.response === null) {
+                        reject(new Error('Game download failed (HTTP ' + request.status + ').'));
+                        return;
+                    }
+                    resolve(request.response);
+                };
+                request.onerror = () => reject(new Error('Connection lost while downloading the game.'));
+                request.onabort = () => reject(new Error('Game download cancelled.'));
+                request.send();
+            });
+        } finally {
+            clearInterval(idleTimer);
+            if (transfer) transfer.hidden = true;
+        }
+    };
+
     /**
      * Safely wraps navigator.wakeLock.request to prevent uncaught NotAllowedError exceptions
      * (e.g. "The requesting page is not visible at PlatformEmscriptenDoSetWakeLock")
