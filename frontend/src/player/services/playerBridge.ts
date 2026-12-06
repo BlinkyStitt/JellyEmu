@@ -644,8 +644,10 @@ export class PlayerBridge {
     }
   }
 
-  public static async deleteCachedRom(_itemId?: string): Promise<boolean> {
+  public static async deleteCachedRom(itemId?: string): Promise<boolean> {
     try {
+      const cache = (window as any).JellyEmu;
+      if (typeof cache?.clearRomCache === 'function') await cache.clearRomCache(itemId);
       const e = this.getEmulator();
       if (e && e.gameManager && typeof e.gameManager.deleteCache === 'function') {
         e.gameManager.deleteCache();

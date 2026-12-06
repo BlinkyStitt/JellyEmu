@@ -5,16 +5,41 @@ const vm = require('node:vm');
 const { webcrypto } = require('node:crypto');
 
 function fixture() {
-  const entries = new Map();
-  const storage = new Map();
+  const stores = { files: new Map(), chunks: new Map() };
   const state = { version: 'one', gets: 0, denied: false, failPut: false };
   const bytes = new Uint8Array([1, 2, 3, 4]);
-  const cache = {
-    async keys() { return [...entries.keys()].map(url => ({ url })); },
-    async match(key) { return entries.get(typeof key === 'string' ? key : key.url)?.clone(); },
-    async delete(key) { return entries.delete(typeof key === 'string' ? key : key.url); },
-    async put(key, value) { if (state.failPut) throw new Error('quota'); entries.set(key, value.clone()); }
+  const database = {
+    createObjectStore() {}, close() {},
+    transaction() {
+      const tx = { abort() {}, objectStore(name) {
+        const map = stores[name];
+        function request(action) {
+          const request = {};
+          queueMicrotask(() => {
+            try { request.result = action(); tx.oncomplete(); }
+            catch (error) { tx.error = error; tx.onerror(); }
+          });
+          return request;
+        }
+        return {
+          get: key => request(() => map.get(key)),
+          getAll: () => request(() => [...map.values()]),
+          delete: key => request(() => map.delete(key)),
+          put: (value, key) => request(() => {
+            if (state.failPut) throw new Error('quota');
+            map.set(key ?? value.key, value);
+            return key ?? value.key;
+          })
+        };
+      }};
+      return tx;
+    }
   };
+  const indexedDB = { open() {
+    const request = { result: database };
+    queueMicrotask(() => { request.onupgradeneeded(); request.onsuccess(); });
+    return request;
+  }};
   class Xhr {
     open() {}
     setRequestHeader() {}
@@ -27,17 +52,16 @@ function fixture() {
   }
   const context = {
     console: { warn() {} }, Blob, Response, URL, TextEncoder, Uint8Array,
-    crypto: webcrypto, caches: { open: async () => cache }, XMLHttpRequest: Xhr,
+    crypto: webcrypto, indexedDB, navigator: {}, XMLHttpRequest: Xhr,
     fetch: async () => new Response(null, { status: state.denied ? 403 : 200, headers: {
       'X-Rom-Version': state.version, 'X-Rom-Size': String(bytes.length)
     }}),
-    localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
     document: { getElementById: () => null }, performance, setInterval, clearInterval,
     location: { href: 'https://jellyfin.example/web/', origin: 'https://jellyfin.example' }
   };
   context.window = context;
   vm.runInNewContext(fs.readFileSync('../Web/jellyemu.utils.js', 'utf8'), context);
-  return { state, load: (token, type = 'arraybuffer') => context.JellyEmu.downloadGame('/rom', { Authorization: token }, type) };
+  return { state, load: (token, type = 'arraybuffer') => context.JellyEmu.downloadGame('/jellyemu/rom/game-1/game.chd', { Authorization: token }, type), clear: id => context.JellyEmu.clearRomCache(id) };
 }
 
 test('reuses a verified ROM while isolating users and invalidating changed files', async () => {
@@ -59,5 +83,17 @@ test('continues launching if storage rejects a cache write', async () => {
   state.failPut = true;
   assert.equal((await load('user-a')).byteLength, 4);
   assert.equal((await load('user-a')).byteLength, 4);
+  assert.equal(state.gets, 2);
+});
+
+
+test('delete cached ROM removes the selected game', async () => {
+  const { state, load, clear } = fixture();
+  await load('user-a');
+  await clear('another-game');
+  await load('user-a');
+  assert.equal(state.gets, 1);
+  await clear('game-1');
+  await load('user-a');
   assert.equal(state.gets, 2);
 });
