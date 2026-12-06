@@ -20,6 +20,35 @@ namespace JellyEmu.Tests
 {
     public class JellyEmuRomControllerTests
     {
+        [Fact]
+        public async Task Rom_CacheVersion_ChangesWhenFileChanges()
+        {
+            var (controller, libraryManagerMock, tempDir) = CreateController();
+            try
+            {
+                var path = Path.Combine(tempDir, "game.chd");
+                await File.WriteAllTextAsync(path, "first");
+                var itemId = Guid.NewGuid();
+                var item = RomItem(path);
+                libraryManagerMock.Setup(l => l.GetItemById(itemId)).Returns(item.Object);
+                controller.Request.Method = "HEAD";
+
+                Assert.IsType<OkResult>(await controller.Rom(itemId.ToString("N"), cacheVersion: true));
+                var first = controller.Response.Headers["X-Rom-Version"].ToString();
+                Assert.NotEmpty(first);
+                Assert.Equal("5", controller.Response.Headers["X-Rom-Size"].ToString());
+                Assert.False(controller.Response.Headers.ContainsKey("X-Rom-Hash"));
+
+                await File.WriteAllTextAsync(path, "changed file");
+                Assert.IsType<OkResult>(await controller.Rom(itemId.ToString("N"), cacheVersion: true));
+                Assert.NotEqual(first, controller.Response.Headers["X-Rom-Version"].ToString());
+            }
+            finally
+            {
+                Directory.Delete(tempDir, true);
+            }
+        }
+
         private static (JellyEmuRomController controller, Mock<ILibraryManager> libraryManagerMock, string tempDir) CreateController()
         {
             var tempDir = Path.Combine(Path.GetTempPath(), "je_test_" + Guid.NewGuid().ToString("N"));
