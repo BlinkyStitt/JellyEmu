@@ -48,7 +48,11 @@
         </div>
         <div id="je-loader-title">{{ game_name }}</div>
         <div id="je-loader-system">PlayStation 2</div>
-        <div id="je-loader-status">Preparing Play! WebAssembly core…</div>
+        <div id="je-loader-status" role="status">Preparing Play! WebAssembly core…</div>
+        <div id="je-loader-transfer" hidden>
+            <progress aria-label="Game download"></progress>
+            <div id="je-loader-transfer-details"></div>
+        </div>
     </div>
 
     <!-- Live Stats HUD -->
@@ -259,12 +263,11 @@
                     if (vg) vg.classList.add('je-active');
                 }
 
-                statusEl.textContent = 'Fetching ROM data…';
-                console.log('[JellyEmu Play!] Fetching ROM from:', JELLYEMU_CONFIG.romUrl);
-
-                const romResponse = await fetch(JELLYEMU_CONFIG.romUrl);
-                if (!romResponse.ok) throw new Error('Failed to download ROM from server.');
-                const romBlob = await romResponse.blob();
+                const romBlob = await window.JellyEmu.downloadGame(
+                    JELLYEMU_CONFIG.romUrl,
+                    window.JellyEmu.getAuthHeaders(JELLYEMU_CONFIG.token),
+                    'blob'
+                );
 
                 console.log('[JellyEmu Play!] crossOriginIsolated =', window.crossOriginIsolated, '| isSecureContext =', window.isSecureContext, '| SharedArrayBuffer =', typeof SharedArrayBuffer !== 'undefined');
 

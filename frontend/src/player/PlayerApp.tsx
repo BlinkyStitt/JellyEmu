@@ -57,6 +57,8 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({ initialData }) => {
           }
         } catch (err) {
           console.error('[PlayerApp] RetroKit boot error:', err);
+          const status = document.getElementById('je-loader-status');
+          if (status) status.textContent = err instanceof Error ? err.message : 'The game could not start.';
         }
       }
     };
