@@ -18,6 +18,7 @@ namespace JellyEmu.Controllers
     /// Routes: /jellyemu/save/*, /jellyemu/sram/*, /jellyemu/slot/*, /jellyemu/saves/*,
     ///         /jellyemu/save-screenshot/*
     /// </summary>
+    [Authorize]
     public class JellyEmuSaveController : JellyEmuBaseController
     {
         public JellyEmuSaveController(
@@ -44,6 +45,7 @@ namespace JellyEmu.Controllers
         {
             if (!IsValidId(itemId) || !IsValidId(userId))
                 return BadRequest("Invalid item or user ID.");
+            if (!VerifyUser(userId)) return Forbid();
 
             var targetSlot = slot ?? slotRoute;
             if (targetSlot.HasValue)
@@ -95,6 +97,7 @@ namespace JellyEmu.Controllers
         {
             if (!IsValidId(itemId) || !IsValidId(userId))
                 return BadRequest("Invalid item or user ID.");
+            if (!VerifyUser(userId)) return Forbid();
 
             var slotNum = Math.Max(1, slot ?? slotRoute ?? 1);
             var cacheKey = JellyEmuCacheKeys.Save(itemId, userId, slotNum);
@@ -256,6 +259,7 @@ namespace JellyEmu.Controllers
         {
             if (!IsValidId(itemId) || !IsValidId(userId))
                 return BadRequest("Invalid item or user ID.");
+            if (!VerifyUser(userId)) return Forbid();
 
             var cacheKey = JellyEmuCacheKeys.SaveSlots(itemId, userId);
             if (CacheService.TryGetValue<List<object>>(cacheKey, out var cachedSlots) && cachedSlots != null)
@@ -367,13 +371,25 @@ namespace JellyEmu.Controllers
                         {
                             gameName = item.Name;
                             hasArt   = item.HasImage(MediaBrowser.Model.Entities.ImageType.Primary);
+                            
+                            var resolvedPlatform = ResolvePlatformTag(item);
+                            if (!string.IsNullOrEmpty(resolvedPlatform) && !resolvedPlatform.Equals("Unknown", StringComparison.OrdinalIgnoreCase))
+                            {
+                                platform = resolvedPlatform;
+                            }
+
                             if (item.Tags != null)
                             {
                                 foreach (var tag in item.Tags)
                                 {
-                                    if (tag == "JellyEmu") continue;
-                                    if (knownRegions.Contains(tag)) { if (string.IsNullOrEmpty(region)) region = tag; }
-                                    else                             { if (string.IsNullOrEmpty(platform)) platform = tag; }
+                                    if (tag.Equals("JellyEmu", StringComparison.OrdinalIgnoreCase) ||
+                                        tag.Equals("Game", StringComparison.OrdinalIgnoreCase) ||
+                                        tag.Equals("Unsupported", StringComparison.OrdinalIgnoreCase)) continue;
+
+                                    if (knownRegions.Contains(tag))
+                                    {
+                                        if (string.IsNullOrEmpty(region)) region = tag;
+                                    }
                                 }
                             }
                         }
@@ -423,6 +439,7 @@ namespace JellyEmu.Controllers
         {
             if (!IsValidId(itemId) || !IsValidId(userId))
                 return BadRequest("Invalid item or user ID.");
+            if (!VerifyUser(userId)) return Forbid();
 
             var slotNum = Math.Max(1, slot);
             var cacheKey = JellyEmuCacheKeys.SaveScreenshot(itemId, userId, slotNum);
@@ -587,6 +604,7 @@ namespace JellyEmu.Controllers
         {
             if (!IsValidId(itemId) || !IsValidId(userId))
                 return BadRequest("Invalid item or user ID.");
+            if (!VerifyUser(userId)) return Forbid();
 
             var slotNum = Math.Max(1, slot ?? slotRoute ?? 1);
             var path = GetSramPath(userId, itemId, slotNum);
@@ -615,6 +633,7 @@ namespace JellyEmu.Controllers
         {
             if (!IsValidId(itemId) || !IsValidId(userId))
                 return BadRequest("Invalid item or user ID.");
+            if (!VerifyUser(userId)) return Forbid();
 
             var slotNum = Math.Max(1, slot ?? slotRoute ?? 1);
             var cacheKey = JellyEmuCacheKeys.Sram(itemId, userId, slotNum);

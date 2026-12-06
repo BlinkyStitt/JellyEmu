@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using JellyEmu.Services;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Library;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
@@ -13,9 +14,10 @@ using Microsoft.Extensions.Logging;
 namespace JellyEmu.Controllers
 {
     /// <summary>
-    /// Handles user preferences (global, system, game scopes) stored in SQLite.
+    /// Handles user preferences (global, system, game scopes) stored in LiteDB.
     /// Routes: /jellyemu/prefs/*
     /// </summary>
+    [Authorize]
     [ApiController]
     public class JellyEmuPrefsController : JellyEmuBaseController
     {
@@ -37,6 +39,7 @@ namespace JellyEmu.Controllers
         [ProducesResponseType(StatusCodes.Status200OK)]
         public async Task<IActionResult> GetEffectivePrefs(string userId, [FromQuery] string? platform)
         {
+            if (!VerifyUser(userId)) return Forbid();
             var cacheKey = JellyEmuCacheKeys.EffectivePrefs(userId, platform);
             if (CacheService.TryGetValue<object>(cacheKey, out var cachedDto) && cachedDto != null)
             {
@@ -65,7 +68,8 @@ namespace JellyEmu.Controllers
                 vsync               = prefs.Vsync,
                 ffrate              = prefs.FfRate,
                 smrate              = prefs.SmRate,
-                showFps             = prefs.ShowFps
+                showFps             = prefs.ShowFps,
+                audioEq             = prefs.AudioEq
             };
             CacheService.Set(cacheKey, (object)result, slidingExpiration: TimeSpan.FromHours(2));
             return Ok(result);
@@ -80,6 +84,7 @@ namespace JellyEmu.Controllers
         [ProducesResponseType(StatusCodes.Status200OK)]
         public async Task<IActionResult> GetScopedPrefs(string userId, [FromQuery] string? scope, [FromQuery] string? targetId)
         {
+            if (!VerifyUser(userId)) return Forbid();
             var targetScope = string.IsNullOrWhiteSpace(scope) ? "global" : scope;
             var target = targetId ?? string.Empty;
             var cacheKey = JellyEmuCacheKeys.ScopedPrefs(userId, targetScope, target);
@@ -109,6 +114,7 @@ namespace JellyEmu.Controllers
         [ProducesResponseType(StatusCodes.Status200OK)]
         public async Task<IActionResult> GetOverridesSummary(string userId)
         {
+            if (!VerifyUser(userId)) return Forbid();
             var cacheKey = JellyEmuCacheKeys.PrefsSummary(userId);
             if (CacheService.TryGetValue<object>(cacheKey, out var cached) && cached != null)
             {
@@ -128,16 +134,19 @@ namespace JellyEmu.Controllers
         /// <summary>
         /// Upserts preferences at the specified scope (global, system, or game).
         /// Path: POST /jellyemu/prefs/{userId}
-        /// Body can be either:
-        ///   1. { "scope": "system", "targetId": "SNES", "preferences": { "shader": "crt-easymode", ... } }
-        ///   2. Direct dictionary { "shader": "crt-easymode", ... } (defaults to global scope)
+        /// Accepts scoped payload ({ scope, targetId, preferences }) or direct key-value dictionary (global).
         /// </summary>
+        /// <param name="userId">Target Jellyfin user GUID.</param>
+        /// <param name="scope">Optional query scope override (global, system, game).</param>
+        /// <param name="targetId">Optional target identifier (system name or item GUID).</param>
+        /// <returns>HTTP status indicating upsert result.</returns>
         [HttpPost("/jellyemu/prefs/{userId}")]
         [Produces(MediaTypeNames.Application.Json)]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         public async Task<IActionResult> PostPrefs(string userId, [FromQuery] string? scope, [FromQuery] string? targetId)
         {
+            if (!VerifyUser(userId)) return Forbid();
             try
             {
                 var body = await new StreamReader(Request.Body).ReadToEndAsync();
@@ -216,6 +225,7 @@ namespace JellyEmu.Controllers
         [ProducesResponseType(StatusCodes.Status200OK)]
         public async Task<IActionResult> DeletePref(string userId, [FromQuery] string scope, [FromQuery] string targetId, [FromQuery] string? key)
         {
+            if (!VerifyUser(userId)) return Forbid();
             var success = await PreferenceService.DeletePreferenceAsync(userId, scope, targetId, key);
 
             // Evict effective, scoped, and summary caches for this user
@@ -242,6 +252,7 @@ namespace JellyEmu.Controllers
         [ProducesResponseType(StatusCodes.Status200OK)]
         public async Task<IActionResult> ResetPrefs(string userId)
         {
+            if (!VerifyUser(userId)) return Forbid();
             var success = await PreferenceService.ResetUserPreferencesAsync(userId);
 
             // Evict effective, scoped, and summary caches for this user

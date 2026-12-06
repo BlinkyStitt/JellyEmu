@@ -323,22 +323,6 @@
                                 </select>
                                 <div class="je-field-desc">Physical gamepad rumble vibration feedback.</div>
                             </div>
-
-                            <div class="je-input-container">
-                                <label class="je-input-label">On-Screen Mobile Gamepad</label>
-                                <select id="je-pref-vg" class="je-select">
-                                    ${renderOptions(_settingOptions.virtualGamepad, p.virtualGamepad || '0')}
-                                </select>
-                                <div class="je-field-desc">Touchscreen controls overlay for mobile devices.</div>
-                            </div>
-
-                            <div class="je-input-container">
-                                <label class="je-input-label">Mobile Gamepad Layout</label>
-                                <select id="je-pref-vg-lefty" class="je-select">
-                                    ${renderOptions(_settingOptions.virtualGamepadLefty, p.virtualGamepadLefty || '0')}
-                                </select>
-                                <div class="je-field-desc">D-pad and action button orientation on mobile.</div>
-                            </div>
                         </div>
 
                         <div class="je-actions">
@@ -367,9 +351,7 @@
                             ffrate: container.querySelector('#je-pref-ffrate').value,
                             smrate: container.querySelector('#je-pref-smrate').value,
                             autosave: container.querySelector('#je-pref-autosave').value,
-                            haptics: container.querySelector('#je-pref-haptics').value,
-                            virtualGamepad: container.querySelector('#je-pref-vg').value,
-                            virtualGamepadLefty: container.querySelector('#je-pref-vg-lefty').value
+                            haptics: container.querySelector('#je-pref-haptics').value
                         }
                     };
 
@@ -404,7 +386,7 @@
                         <span class="material-icons" style="color:var(--accent, #00a4dc)">devices</span>
                         Platform & Console Settings
                     </h2>
-                    <div class="je-settings-section-desc">Configure emulation core, shader, rotation, performance, audio, and controls for a specific system.</div>
+                    <div class="je-settings-section-desc">Select the Libretro core used to emulate a specific system. All display, control, and performance options are managed globally.</div>
 
                     <div class="je-input-container" style="margin-bottom:2em;">
                         <label class="je-input-label">Select System / Platform</label>
