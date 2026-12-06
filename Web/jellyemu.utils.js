@@ -56,9 +56,13 @@
                     sampleTime = lastProgress;
                     sampleBytes = loaded;
 
+                    const rate = bytesPerSecond > 0
+                        ? ' · ' + (bytesPerSecond * 8 / 1e6).toFixed(1) + ' Mbps'
+                        : '';
+
                     if (!lengthComputable || total <= 0 || loaded > total) {
                         bar?.removeAttribute('value');
-                        if (details) details.textContent = formatGameSize(loaded) + ' downloaded';
+                        if (details) details.textContent = formatGameSize(loaded) + ' downloaded' + rate;
                         return;
                     }
 
@@ -75,7 +79,7 @@
                             const remaining = minutes ? minutes + 'm ' + (seconds % 60) + 's' : seconds + 's';
                             eta = ' · About ' + remaining + ' left';
                         }
-                        details.textContent = percent + '% · ' + formatGameSize(loaded) + ' of ' + formatGameSize(total) + eta;
+                        details.textContent = percent + '% · ' + formatGameSize(loaded) + ' of ' + formatGameSize(total) + rate + eta;
                     }
                 };
 
