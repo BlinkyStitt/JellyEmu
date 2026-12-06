@@ -704,7 +704,7 @@ export class PlayerBridge {
     }
     if (!userId) return;
     try {
-      await fetch(this.getUrl(`/jellyemu/prefs/${userId}`), {
+      const response = await fetch(this.getUrl(`/jellyemu/prefs/${userId}`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -715,6 +715,7 @@ export class PlayerBridge {
           virtualGamepadLefty: String(lefty)
         })
       });
+      if (!response.ok) throw new Error(`Preference save failed (${response.status})`);
     } catch (err) {
       console.warn('[PlayerBridge] syncVirtualControls failed:', err);
     }

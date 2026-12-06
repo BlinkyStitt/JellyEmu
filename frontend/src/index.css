@@ -152,6 +152,25 @@
   transition-duration: 0.1s !important;
 }
 
+.je-generic-gamepad {
+  bottom: max(5rem, calc(4rem + env(safe-area-inset-bottom)));
+}
+
+@media (orientation: portrait) {
+  .je-generic-gamepad, .je-ps-gamepad {
+    bottom: max(12px, env(safe-area-inset-bottom)) !important;
+  }
+
+  body.je-touch-layout #retrokit-canvas {
+    height: var(--je-game-area-height, 100vh) !important;
+  }
+
+  body.je-touch-layout [data-player-dock] {
+    top: max(3.5rem, calc(3.5rem + env(safe-area-inset-top)));
+    bottom: auto;
+  }
+}
+
 .je-ps-gamepad {
   position: fixed;
   z-index: 30;

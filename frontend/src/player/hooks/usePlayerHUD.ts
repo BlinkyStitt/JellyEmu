@@ -155,7 +155,8 @@ export function usePlayerHUD(autoHideMs: number = 3000) {
     }
 
     let timer: any;
-    const onActivity = () => {
+    const onActivity = (event?: Event) => {
+      if (event?.type === 'touchstart' && (event.target as Element | null)?.closest?.('[aria-label="Virtual gamepad"]')) return;
       setVisible(true);
       clearTimeout(timer);
       timer = setTimeout(() => {
