@@ -287,8 +287,19 @@ export class PlayerBridge {
       }
     }
 
-    // Load Game via RetroKit
-    await this.emu.load(primaryRomUrl, {
+    // Keep PS2 disc images as blobs so RetroKit can read slices without copying the whole disc into an ArrayBuffer.
+    const utils = (window as Window & {
+      JellyEmu?: {
+        downloadGame?: (url: string, headers: Record<string, string>, type: 'blob' | 'arraybuffer') => Promise<Blob | ArrayBuffer>;
+      };
+    }).JellyEmu;
+    const rom = utils?.downloadGame
+      ? await utils.downloadGame(primaryRomUrl, this.getAuthHeaders(), config.core === 'play' ? 'blob' : 'arraybuffer')
+      : primaryRomUrl;
+    const loaderStatus = document.getElementById('je-loader-status');
+    if (loaderStatus) loaderStatus.textContent = 'Starting emulator…';
+
+    await this.emu.load(rom, {
       core: config.core,
       system: config.platformTag,
       platformTag: config.platformTag,
@@ -653,7 +664,35 @@ export class PlayerBridge {
     }
   }
 
-  public static async syncVirtualControls(userId: string, enabled: boolean, lefty: boolean): Promise<void> {
+  public static sendVirtualInput(id: number, pressed: boolean, held: ReadonlySet<number>): void {
+    const input = this.emu?.input;
+    if (!input) return;
+
+    const button = this.JE_ID_TO_BUTTON[id];
+    if (button) {
+      input.sendButton(0, button, pressed);
+      return;
+    }
+
+    const direction = this.JE_ID_TO_AXIS[id];
+    if (direction) {
+      let value = 0;
+      for (const heldId of held) {
+        const heldDirection = this.JE_ID_TO_AXIS[heldId];
+        if (heldDirection?.axis === direction.axis) value += heldDirection.direction;
+      }
+      input.sendAxis(0, direction.axis, value);
+    }
+  }
+
+  public static sendVirtualStick(side: 'left' | 'right', x: number, y: number): void {
+    const input = this.emu?.input;
+    if (!input) return;
+    input.sendAxis(0, side === 'left' ? 'L_STICK_X' : 'R_STICK_X', x);
+    input.sendAxis(0, side === 'left' ? 'L_STICK_Y' : 'R_STICK_Y', y);
+  }
+
+  public static async syncVirtualControls(userId: string | undefined, enabled: boolean, lefty: boolean): Promise<void> {
     const e = this.getEmulator();
     if (e) {
       if (typeof e.toggleVirtualGamepad === 'function') e.toggleVirtualGamepad(enabled);
