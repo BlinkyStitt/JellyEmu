@@ -379,6 +379,14 @@ namespace JellyEmu.Tests
                 var fileResult = Assert.IsType<FileStreamResult>(
                     controller.GetRomCompanionFile(itemIdStr, "Disc%201/Track%2001%20%5BRev%20A%5D.bin", TestUser.Id.ToString("N")));
                 fileResult.FileStream.Dispose();
+                controller.Request.Method = "HEAD";
+                Assert.IsType<OkResult>(controller.GetRomCompanionFile(itemIdStr, "Disc%201/Track%2001%20%5BRev%20A%5D.bin", TestUser.Id.ToString("N"), cacheVersion: true));
+                var version = controller.Response.Headers["X-Rom-Version"].ToString();
+                Assert.Equal("2", controller.Response.Headers["X-Rom-Size"].ToString());
+                await File.WriteAllBytesAsync(binPath, new byte[] { 0xAA, 0xBB, 0xCC });
+                Assert.IsType<OkResult>(controller.GetRomCompanionFile(itemIdStr, "Disc%201/Track%2001%20%5BRev%20A%5D.bin", TestUser.Id.ToString("N"), cacheVersion: true));
+                Assert.NotEqual(version, controller.Response.Headers["X-Rom-Version"].ToString());
+                Assert.IsType<NotFoundResult>(controller.GetRomCompanionFile(itemIdStr, "../outside.bin", TestUser.Id.ToString("N"), cacheVersion: true));
             }
             finally
             {

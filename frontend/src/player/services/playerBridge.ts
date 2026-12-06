@@ -242,6 +242,12 @@ export class PlayerBridge {
     let resolvedFileName = `${cleanGameName}.${ext}`;
     let additionalFiles: Array<{ name: string; data: Uint8Array }> | undefined;
 
+    const utils = (window as Window & {
+      JellyEmu?: {
+        downloadGame?: (url: string, headers: Record<string, string>, type: 'blob' | 'arraybuffer') => Promise<Blob | ArrayBuffer>;
+      };
+    }).JellyEmu;
+
     // Fetch multi-file / folder manifest if applicable
     if (config.hasAdditionalFiles && config.itemId) {
       try {
@@ -258,14 +264,17 @@ export class PlayerBridge {
           }
           const companions = fileList.filter((f) => f.name && f.name !== resolvedFileName && f.url);
           if (companions.length > 0) {
-            const loaded = await Promise.all(
-              companions.map(async (f) => {
-                const r = await fetch(this.getUrl(f.url), { headers: this.getAuthHeaders() });
-                if (!r.ok) return null;
-                return { name: f.name, data: new Uint8Array(await r.arrayBuffer()) };
-              })
-            );
-            additionalFiles = loaded.filter((x): x is { name: string; data: Uint8Array } => x !== null);
+            additionalFiles = [];
+            for (const f of companions) {
+              const url = this.getUrl(f.url);
+              if (utils?.downloadGame) {
+                const data = await utils.downloadGame(url, this.getAuthHeaders(), 'arraybuffer');
+                additionalFiles.push({ name: f.name, data: new Uint8Array(data as ArrayBuffer) });
+              } else {
+                const r = await fetch(url, { headers: this.getAuthHeaders() });
+                if (r.ok) additionalFiles.push({ name: f.name, data: new Uint8Array(await r.arrayBuffer()) });
+              }
+            }
           }
         }
       } catch (err) {
@@ -323,11 +332,6 @@ export class PlayerBridge {
     }
 
     // Keep PS2 disc images as blobs so RetroKit can read slices without copying the whole disc into an ArrayBuffer.
-    const utils = (window as Window & {
-      JellyEmu?: {
-        downloadGame?: (url: string, headers: Record<string, string>, type: 'blob' | 'arraybuffer') => Promise<Blob | ArrayBuffer>;
-      };
-    }).JellyEmu;
     const rom = utils?.downloadGame
       ? await utils.downloadGame(primaryRomUrl, this.getAuthHeaders(), config.core === 'play' ? 'blob' : 'arraybuffer')
       : primaryRomUrl;
