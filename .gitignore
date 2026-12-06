@@ -1,7 +1,30 @@
+# Build & Output
 bin/
 obj/
-.vscode/settings.json
+publish/
+dist/
+
+# IDE & OS
+.vs/
+.vscode/
 *.user
 *.suo
+*.userosscache
+*.sln.docstates
 .DS_Store
+Thumbs.db
+
+# Documentation & Scratch Planning
 plans/
+
+# Local backups & test artifacts
+*.backup/
+.backup/
+PadTest/
+
+# Frontend dependencies & build artifacts
+frontend/node_modules/
+frontend/dist/
+frontend/.turbo/
+Web/dist/
+

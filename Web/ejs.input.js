@@ -1,4 +1,86 @@
 (function () {
+    // ==========================================
+    // - EMULATORJS GAMEPAD BUG DEFENSIVE SHIELD -
+    // Protects against: TypeError: Cannot read properties of undefined (reading 'id') at connected
+    // Occurs when GamepadHandler dispatches connected with gamepadIndex (hardware device index)
+    // while emulator.min.js erroneously indexes the dense gamepads array directly.
+    // ==========================================
+    function _jeWrapGamepadHandler(gpHandler) {
+        if (!gpHandler || gpHandler.__jePatched) return;
+        gpHandler.__jePatched = true;
+
+        if (Array.isArray(gpHandler.gamepads) && !gpHandler.gamepads.__jePatched) {
+            var rawArr = gpHandler.gamepads;
+            try {
+                gpHandler.gamepads = new Proxy(rawArr, {
+                    get: function (target, prop, receiver) {
+                        if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+                            var idx = parseInt(prop, 10);
+                            if (idx in target && target[idx] !== undefined) {
+                                return target[idx];
+                            }
+                            var found = target.find(function (g) {
+                                return g && (g.index === idx || g.gamepadIndex === idx);
+                            });
+                            if (found) return found;
+                            if (target.length > 0 && target[0]) return target[0];
+                            return { id: 'Gamepad', index: idx, axes: [], buttons: {} };
+                        }
+                        if (prop === '__jePatched') return true;
+                        return Reflect.get(target, prop, receiver);
+                    }
+                });
+            } catch (_) { }
+        }
+
+        if (typeof gpHandler.dispatchEvent === 'function' && !gpHandler.dispatchEvent.__jeGuarded) {
+            var origDispatch = gpHandler.dispatchEvent.bind(gpHandler);
+            var guardedDispatch = function (name, arg) {
+                try {
+                    return origDispatch(name, arg);
+                } catch (err) {
+                    console.warn('[JellyEmu] Guarded GamepadHandler dispatchEvent error on ' + name + ':', err);
+                }
+            };
+            guardedDispatch.__jeGuarded = true;
+            gpHandler.dispatchEvent = guardedDispatch;
+        }
+    }
+    window._jeWrapGamepadHandler = _jeWrapGamepadHandler;
+
+    try {
+        var _realEmulatorJS = window.EmulatorJS;
+        Object.defineProperty(window, 'EmulatorJS', {
+            configurable: true,
+            enumerable: true,
+            get: function () {
+                return _realEmulatorJS;
+            },
+            set: function (Original) {
+                if (typeof Original === 'function') {
+                    _realEmulatorJS = function PatchedEmulatorJS() {
+                        var inst = Reflect.construct(Original, arguments, PatchedEmulatorJS);
+                        if (inst && inst.gamepad) {
+                            _jeWrapGamepadHandler(inst.gamepad);
+                        }
+                        return inst;
+                    };
+                    _realEmulatorJS.prototype = Original.prototype;
+                    try { Object.setPrototypeOf(_realEmulatorJS, Original); } catch (_) { }
+                } else {
+                    _realEmulatorJS = Original;
+                }
+            }
+        });
+    } catch (_) { }
+
+    var _jeGpWatchTimer = setInterval(function () {
+        if (window.EJS_emulator && window.EJS_emulator.gamepad) {
+            _jeWrapGamepadHandler(window.EJS_emulator.gamepad);
+        }
+    }, 100);
+    setTimeout(function () { clearInterval(_jeGpWatchTimer); }, 30000);
+
     var cfg = window.JellyEmuConfig || {};
     var itemId      = cfg.itemId      || '';
     var userId      = cfg.userId      || '';
@@ -39,7 +121,12 @@
         { id: 27, label: 'FAST FORWARD', description: 'Toggle fast forward emulation' },
         { id: 28, label: 'REWIND', description: 'Rewind gameplay in real time' },
         { id: 29, label: 'SLOW MOTION', description: 'Toggle slow motion gameplay' },
-        { id: 30, label: 'EXIT GAME', description: 'Exit emulation and return to Jellyfin' }
+        { id: 30, label: 'EXIT GAME', description: 'Exit emulation and return to Jellyfin' },
+        { id: 31, label: 'PAUSE / RESUME', description: 'Pause or resume emulation' },
+        { id: 32, label: 'RESTART GAME', description: 'Restart / reset current game' },
+        { id: 33, label: 'MUTE AUDIO', description: 'Toggle audio mute on/off' },
+        { id: 34, label: 'SCREENSHOT', description: 'Capture in-game screenshot' },
+        { id: 35, label: 'FULLSCREEN', description: 'Toggle fullscreen display' }
     ];
 
     // ==========================================
@@ -146,61 +233,182 @@
     // - Hotkey handlers -
     var _jeActiveSlot = activeSlot;
 
+    function _jeNotify(payload) {
+        if (!payload) return;
+        try {
+            window.dispatchEvent(new CustomEvent('jellyemu:notify', { detail: payload }));
+        } catch (_) {}
+    }
+
     function _jeHotkeyAction(idx) {
         switch (idx) {
             case 24: // Quick Save
                 var g = gm(); if (!g) return;
+                var saveSlot = _jeActiveSlot;
+                _jeNotify({ message: 'Saving State...', subtext: 'Slot ' + saveSlot, icon: 'save', variant: 'info' });
                 Promise.resolve(g.getState()).then(function (rawState) {
-                    var state = _jeEnsureBinary(rawState); if (!state) return;
+                    var state = _jeEnsureBinary(rawState);
+                    if (!state) {
+                        _jeNotify({ message: 'Save Failed', subtext: 'Empty state data', icon: 'save', variant: 'danger' });
+                        return;
+                    }
                     var saveHeaders = { 'Content-Type': 'application/octet-stream' };
-                    jeFetch('/jellyemu/save/' + itemId + '/' + userId + '?slot=' + _jeActiveSlot, {
+                    jeFetch('/jellyemu/save/' + itemId + '/' + userId + '?slot=' + saveSlot, {
                         method: 'POST', headers: saveHeaders, body: state
                     }).then(function (r) {
                         if (!r.ok) throw new Error('Save rejected');
+                        _jeNotify({ message: 'State Saved', subtext: 'Saved to Slot ' + saveSlot, icon: 'save', variant: 'success' });
                         var canvas = document.querySelector('canvas.ejs_canvas') || document.querySelector('canvas');
                         if (canvas) {
                             try {
                                 var ssHeaders = { 'Content-Type': 'application/json' };
-                                jeFetch('/jellyemu/save-screenshot/' + itemId + '/' + userId + '/' + _jeActiveSlot, {
+                                jeFetch('/jellyemu/save-screenshot/' + itemId + '/' + userId + '/' + saveSlot, {
                                     method: 'POST', headers: ssHeaders,
                                     body: JSON.stringify({ dataUrl: canvas.toDataURL('image/png') })
                                 }).catch(function () {});
                             } catch (e) {}
                         }
-                    }).catch(function (err) { console.error('[JellyEmu] Quick save failed:', err); });
+                    }).catch(function (err) {
+                        console.error('[JellyEmu] Quick save failed:', err);
+                        _jeNotify({ message: 'Save Failed', subtext: 'Slot ' + saveSlot, icon: 'save', variant: 'danger' });
+                    });
                 });
                 break;
             case 25: // Quick Load
-                jeFetch('/jellyemu/save/' + itemId + '/' + userId + '?slot=' + _jeActiveSlot)
+                var loadSlot = _jeActiveSlot;
+                _jeNotify({ message: 'Loading State...', subtext: 'Slot ' + loadSlot, icon: 'load', variant: 'info' });
+                jeFetch('/jellyemu/save/' + itemId + '/' + userId + '?slot=' + loadSlot)
                     .then(function (r) { if (!r.ok) throw new Error('No save'); return r.arrayBuffer(); })
-                    .then(function (buf) { var g = gm(); if (g) g.loadState(new Uint8Array(buf)); })
-                    .catch(function (err) { console.warn('[JellyEmu] Quick load failed:', err); });
+                    .then(function (buf) {
+                        var g = gm();
+                        if (g) {
+                            g.loadState(new Uint8Array(buf));
+                            _jeNotify({ message: 'State Loaded', subtext: 'Loaded Slot ' + loadSlot, icon: 'load', variant: 'success' });
+                        }
+                    })
+                    .catch(function (err) {
+                        console.warn('[JellyEmu] Quick load failed:', err);
+                        _jeNotify({ message: 'No Save Found', subtext: 'Slot ' + loadSlot + ' is empty', icon: 'load', variant: 'warning' });
+                    });
                 break;
             case 26: // Change Slot
                 _jeActiveSlot = (_jeActiveSlot % 5) + 1;
                 console.log('[JellyEmu] Active save slot ->', _jeActiveSlot);
+                _jeNotify({ message: 'Active Save Slot', subtext: 'Switched to Slot ' + _jeActiveSlot, icon: 'slot', variant: 'accent' });
                 break;
             case 27: // Fast Forward
                 window._jeFFActive = !window._jeFFActive;
-                var gff = gm(); if (gff) gff.toggleFastForward(window._jeFFActive ? 1 : 0);
+                if (window._jeFFActive) {
+                    window._jeSlowActive = false;
+                    var gsOff = gm(); if (gsOff && gsOff.toggleSlowMotion) gsOff.toggleSlowMotion(0);
+                    var slowBtnOff = document.getElementById('je-btn-slow');
+                    if (slowBtnOff) slowBtnOff.classList.remove('je-active');
+                    _jeNotify({ message: 'Fast Forward: ON', subtext: 'Speed boosted', icon: 'fastforward', variant: 'warning' });
+                } else {
+                    _jeNotify({ message: 'Fast Forward: OFF', subtext: 'Normal speed restored', icon: 'fastforward', variant: 'default' });
+                }
+                var gff = gm(); if (gff && gff.toggleFastForward) gff.toggleFastForward(window._jeFFActive ? 1 : 0);
                 var ffBtn = document.getElementById('je-btn-ff');
                 if (ffBtn) ffBtn.classList.toggle('je-active', window._jeFFActive);
+                try {
+                    window.dispatchEvent(new CustomEvent('jellyemu:speed-changed', {
+                        detail: { ff: !!window._jeFFActive, slow: !!window._jeSlowActive }
+                    }));
+                } catch (_) {}
                 break;
             case 28: // Rewind
                 var gr = gm(); if (gr && gr.toggleRewind) gr.toggleRewind(1);
+                _jeNotify({ message: 'Rewinding...', subtext: 'Rewinding gameplay', icon: 'rewind', variant: 'info' });
                 break;
             case 29: // Slow Motion
                 window._jeSlowActive = !window._jeSlowActive;
-                var gs = gm(); if (gs) gs.toggleSlowMotion(window._jeSlowActive ? 1 : 0);
+                if (window._jeSlowActive) {
+                    window._jeFFActive = false;
+                    var gffOff = gm(); if (gffOff && gffOff.toggleFastForward) gffOff.toggleFastForward(0);
+                    var ffBtnOff = document.getElementById('je-btn-ff');
+                    if (ffBtnOff) ffBtnOff.classList.remove('je-active');
+                    _jeNotify({ message: 'Slow Motion: ON', subtext: 'Speed reduced', icon: 'slowmotion', variant: 'accent' });
+                } else {
+                    _jeNotify({ message: 'Slow Motion: OFF', subtext: 'Normal speed restored', icon: 'slowmotion', variant: 'default' });
+                }
+                var gs = gm(); if (gs && gs.toggleSlowMotion) gs.toggleSlowMotion(window._jeSlowActive ? 1 : 0);
                 var slowBtn = document.getElementById('je-btn-slow');
                 if (slowBtn) slowBtn.classList.toggle('je-active', window._jeSlowActive);
+                try {
+                    window.dispatchEvent(new CustomEvent('jellyemu:speed-changed', {
+                        detail: { ff: !!window._jeFFActive, slow: !!window._jeSlowActive }
+                    }));
+                } catch (_) {}
                 break;
             case 30: // Exit Game
                 console.log('[JellyEmu Input] Exit Game triggered via hotkey/combo');
+                _jeNotify({ message: 'Exiting Game...', subtext: 'Closing session', icon: 'exit', variant: 'default' });
                 if (window.EJS_onExit) {
                     window.EJS_onExit();
                 } else if (typeof window.jeExit === 'function') {
                     window.jeExit();
+                }
+                break;
+            case 31: // Pause / Resume
+                if (typeof window.togglePause === 'function') {
+                    window.togglePause();
+                } else {
+                    var gp = gm();
+                    if (gp) {
+                        if (gp.paused) {
+                            if (typeof gp.play === 'function') gp.play();
+                            else if (typeof gp.resume === 'function') gp.resume();
+                            _jeNotify({ message: 'Emulation Resumed', subtext: 'Gameplay active', icon: 'play', variant: 'success' });
+                        } else {
+                            if (typeof gp.pause === 'function') gp.pause();
+                            _jeNotify({ message: 'Emulation Paused', subtext: 'Gameplay paused', icon: 'pause', variant: 'warning' });
+                        }
+                    }
+                }
+                break;
+            case 32: // Restart Game
+                _jeNotify({ message: 'Restarting Game...', subtext: 'Resetting emulator core', icon: 'restart', variant: 'warning' });
+                if (typeof window.jeRestart === 'function') {
+                    window.jeRestart();
+                } else {
+                    var grs = gm();
+                    if (grs && typeof grs.restart === 'function') grs.restart();
+                    else window.location.reload();
+                }
+                break;
+            case 33: // Mute Audio
+                if (typeof window.toggleMute === 'function') {
+                    window.toggleMute();
+                } else {
+                    var ge = gm();
+                    if (ge) {
+                        ge.volume = (ge.volume > 0 ? 0 : 1);
+                        _jeNotify({
+                            message: ge.volume === 0 ? 'Audio Muted' : 'Audio Unmuted',
+                            icon: ge.volume === 0 ? 'mute' : 'unmute',
+                            variant: ge.volume === 0 ? 'default' : 'info'
+                        });
+                    }
+                }
+                break;
+            case 34: // Screenshot
+                if (typeof window.jeTakeScreenshot === 'function') {
+                    window.jeTakeScreenshot();
+                } else {
+                    _jeNotify({ message: 'Screenshot Captured', icon: 'screenshot', variant: 'success' });
+                }
+                break;
+            case 35: // Fullscreen
+                if (!document.fullscreenElement) {
+                    document.documentElement.requestFullscreen().then(function () {
+                        _jeNotify({ message: 'Fullscreen Enabled', icon: 'fullscreen', variant: 'info' });
+                    }).catch(function () {});
+                } else {
+                    if (document.exitFullscreen) {
+                        document.exitFullscreen().then(function () {
+                            _jeNotify({ message: 'Fullscreen Exited', icon: 'exitfullscreen', variant: 'default' });
+                        }).catch(function () {});
+                    }
                 }
                 break;
         }
@@ -285,70 +493,252 @@
         return name + (val > 0 ? ':+1' : ':-1');
     }
 
-    function _jeGetDefaultBindings() {
+    var _jeDefaultHotkeyBinds = {
+        24: { kb1: 49,  kb2: 0, gp1: '', gp2: '', activation: 'press', holdDuration: 5 },
+        25: { kb1: 50,  kb2: 0, gp1: '', gp2: '', activation: 'press', holdDuration: 5 },
+        26: { kb1: 51,  kb2: 0, gp1: '', gp2: '', activation: 'press', holdDuration: 5 },
+        27: { kb1: 107, kb2: 9, gp1: '', gp2: '', activation: 'press', holdDuration: 5 },
+        28: { kb1: 8,   kb2: 0, gp1: '', gp2: '', activation: 'press', holdDuration: 5 },
+        29: { kb1: 109, kb2: 0, gp1: '', gp2: '', activation: 'press', holdDuration: 5 },
+        30: { kb1: 27,  kb2: 0, gp1: '', gp2: '', activation: 'press', holdDuration: 5 },
+        31: { kb1: 32,  kb2: 80, gp1: '', gp2: '', activation: 'press', holdDuration: 5 },
+        32: { kb1: 115, kb2: 0, gp1: '', gp2: '', activation: 'press', holdDuration: 5 },
+        33: { kb1: 77,  kb2: 0, gp1: '', gp2: '', activation: 'press', holdDuration: 5 },
+        34: { kb1: 123, kb2: 0, gp1: '', gp2: '', activation: 'press', holdDuration: 5 },
+        35: { kb1: 70,  kb2: 122, gp1: '', gp2: '', activation: 'press', holdDuration: 5 }
+    };
+
+    function _jeGetDefaultBindingsForPlayer(playerIdx) {
+        playerIdx = (typeof playerIdx === 'number') ? playerIdx : 0;
         var schemeDef = getActiveSchemeDefinition();
         var result = {};
-        if (schemeDef && schemeDef.defaultBindings && Object.keys(schemeDef.defaultBindings).length > 0) {
+        if (schemeDef && schemeDef.playerDefaultBindings && schemeDef.playerDefaultBindings[playerIdx]) {
+            result = JSON.parse(JSON.stringify(schemeDef.playerDefaultBindings[playerIdx]));
+        } else if (playerIdx === 0 && schemeDef && schemeDef.defaultBindings && Object.keys(schemeDef.defaultBindings).length > 0) {
             result = JSON.parse(JSON.stringify(schemeDef.defaultBindings));
+        } else if (playerIdx > 0 && schemeDef && schemeDef.defaultBindings && Object.keys(schemeDef.defaultBindings).length > 0) {
+            // For Player 2+, default gamepad buttons mirror scheme defaults so Controller 2 works out of the box,
+            // while keyboard bindings default to 0 to prevent Player 1 keyboard inputs from clashing with Player 2.
+            var baseDefs = schemeDef.defaultBindings;
+            for (var bKey in baseDefs) {
+                if (baseDefs.hasOwnProperty(bKey)) {
+                    var bVal = baseDefs[bKey];
+                    result[bKey] = {
+                        kb1: 0,
+                        kb2: 0,
+                        gp1: bVal.gp1 || '',
+                        gp2: bVal.gp2 || '',
+                        activation: bVal.activation || 'press',
+                        holdDuration: bVal.holdDuration || 5
+                    };
+                }
+            }
         }
         var buttons = getActiveInputButtons();
         for (var i = 0; i < buttons.length; i++) {
             var id = buttons[i].id;
             if (!result[id]) {
-                result[id] = { kb1: 0, kb2: 0, gp1: '', gp2: '' };
+                result[id] = _jeDefaultHotkeyBinds[id]
+                    ? JSON.parse(JSON.stringify(_jeDefaultHotkeyBinds[id]))
+                    : { kb1: 0, kb2: 0, gp1: '', gp2: '', activation: 'press', holdDuration: 5 };
             }
         }
         return result;
     }
 
-    // - Live binding map -
+    function _jeGetDefaultBindings() {
+        return _jeGetDefaultBindingsForPlayer(0);
+    }
+
+    // - Live multi-player binding maps (limited to 2 players) -
+    var _jePlayerBindings = { 0: {}, 1: {} };
     var _jeBindings = {};
 
-    function _jeEnsureBinding(idx) {
-        if (!_jeBindings[idx] || typeof _jeBindings[idx] !== 'object') {
-            var defaults = _jeGetDefaultBindings();
-            _jeBindings[idx] = (defaults && defaults[idx])
-                ? JSON.parse(JSON.stringify(defaults[idx]))
-                : { kb1: 0, kb2: 0, gp1: '', gp2: '' };
+    function _jeEnsureBinding(idx, playerIdx) {
+        playerIdx = (typeof playerIdx === 'number') ? playerIdx : 0;
+        if (!_jePlayerBindings[playerIdx]) {
+            _jePlayerBindings[playerIdx] = _jeGetDefaultBindingsForPlayer(playerIdx);
         }
-        if (_jeBindings[idx].kb1 === undefined) _jeBindings[idx].kb1 = 0;
-        if (_jeBindings[idx].kb2 === undefined) _jeBindings[idx].kb2 = 0;
-        if (_jeBindings[idx].gp1 === undefined) _jeBindings[idx].gp1 = '';
-        if (_jeBindings[idx].gp2 === undefined) _jeBindings[idx].gp2 = '';
-        return _jeBindings[idx];
+        if (!_jePlayerBindings[playerIdx][idx] || typeof _jePlayerBindings[playerIdx][idx] !== 'object') {
+            var defaults = _jeGetDefaultBindingsForPlayer(playerIdx);
+            _jePlayerBindings[playerIdx][idx] = (defaults && defaults[idx])
+                ? JSON.parse(JSON.stringify(defaults[idx]))
+                : (_jeDefaultHotkeyBinds[idx]
+                    ? JSON.parse(JSON.stringify(_jeDefaultHotkeyBinds[idx]))
+                    : { kb1: 0, kb2: 0, gp1: '', gp2: '', activation: 'press', holdDuration: 5 });
+        }
+        var b = _jePlayerBindings[playerIdx][idx];
+        if (b.kb1 === undefined) b.kb1 = 0;
+        if (b.kb2 === undefined) b.kb2 = 0;
+        if (b.gp1 === undefined) b.gp1 = '';
+        if (b.gp2 === undefined) b.gp2 = '';
+        if (!b.activation) b.activation = 'press';
+        if (!b.holdDuration) b.holdDuration = 5;
+        if (playerIdx === 0) {
+            _jeBindings[idx] = b;
+        }
+        return b;
     }
 
     function _jeLoadBindings(serverPrefs) {
-        var defaults = _jeGetDefaultBindings();
+        var def0 = _jeGetDefaultBindingsForPlayer(0);
+        var def1 = _jeGetDefaultBindingsForPlayer(1);
+
+        _jePlayerBindings = {
+            0: JSON.parse(JSON.stringify(def0)),
+            1: JSON.parse(JSON.stringify(def1))
+        };
+
         try {
-            var raw = (serverPrefs && (serverPrefs.jeBindings || serverPrefs.controls))
-                ? (serverPrefs.jeBindings || serverPrefs.controls)
-                : (cfg.customBindings || null);
+            var raw = (serverPrefs && (serverPrefs.controls || serverPrefs.jeBindings))
+                ? (serverPrefs.controls || serverPrefs.jeBindings)
+                : (cfg.customBindings || (window.JellyEmuConfig && window.JellyEmuConfig.customBindings) || null);
             var saved = raw ? (typeof raw === 'string' ? JSON.parse(raw) : raw) : null;
-            _jeBindings = (saved && typeof saved === 'object') ? saved : JSON.parse(JSON.stringify(defaults));
+            if (saved && typeof saved === 'object') {
+                var isMulti = saved['0'] && typeof saved['0'] === 'object' && saved['0'].kb1 === undefined && saved['0'].gp1 === undefined;
+                if (isMulti) {
+                    Object.keys(saved).forEach(function (pKey) {
+                        var pNum = parseInt(pKey, 10);
+                        if (!isNaN(pNum) && _jePlayerBindings[pNum]) {
+                            var pData = saved[pKey];
+                            Object.keys(pData).forEach(function (bKey) {
+                                var bId = parseInt(bKey, 10);
+                                if (!isNaN(bId)) {
+                                    _jePlayerBindings[pNum][bId] = {
+                                        kb1: pData[bKey].kb1 !== undefined ? pData[bKey].kb1 : (_jePlayerBindings[pNum][bId]?.kb1 || 0),
+                                        kb2: pData[bKey].kb2 !== undefined ? pData[bKey].kb2 : (_jePlayerBindings[pNum][bId]?.kb2 || 0),
+                                        gp1: pData[bKey].gp1 !== undefined ? pData[bKey].gp1 : (_jePlayerBindings[pNum][bId]?.gp1 || ''),
+                                        gp2: pData[bKey].gp2 !== undefined ? pData[bKey].gp2 : (_jePlayerBindings[pNum][bId]?.gp2 || ''),
+                                        activation: pData[bKey].activation || (_jePlayerBindings[pNum][bId]?.activation || 'press'),
+                                        holdDuration: pData[bKey].holdDuration || (_jePlayerBindings[pNum][bId]?.holdDuration || 5)
+                                    };
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    Object.keys(saved).forEach(function (k) {
+                        var numKey = parseInt(k, 10);
+                        if (!isNaN(numKey)) {
+                            _jePlayerBindings[0][numKey] = {
+                                kb1: saved[k].kb1 !== undefined ? saved[k].kb1 : (_jePlayerBindings[0][numKey]?.kb1 || 0),
+                                kb2: saved[k].kb2 !== undefined ? saved[k].kb2 : (_jePlayerBindings[0][numKey]?.kb2 || 0),
+                                gp1: saved[k].gp1 !== undefined ? saved[k].gp1 : (_jePlayerBindings[0][numKey]?.gp1 || ''),
+                                gp2: saved[k].gp2 !== undefined ? saved[k].gp2 : (_jePlayerBindings[0][numKey]?.gp2 || ''),
+                                activation: saved[k].activation || (_jePlayerBindings[0][numKey]?.activation || 'press'),
+                                holdDuration: saved[k].holdDuration || (_jePlayerBindings[0][numKey]?.holdDuration || 5)
+                            };
+                        }
+                    });
+                }
+            }
         } catch (e) {
-            _jeBindings = JSON.parse(JSON.stringify(defaults));
+            console.warn('[JellyEmu] Error parsing saved bindings:', e);
         }
 
-        if (!_jeBindings || typeof _jeBindings !== 'object') {
-            _jeBindings = JSON.parse(JSON.stringify(defaults));
-        }
+        _jeBindings = _jePlayerBindings[0];
+        window._jeBindings = _jeBindings;
+        window._jePlayerBindings = _jePlayerBindings;
 
-        // Ensure all active buttons for current scheme exist in _jeBindings
         var buttons = getActiveInputButtons();
-        for (var i = 0; i < buttons.length; i++) {
-            _jeEnsureBinding(buttons[i].id);
+        for (var p = 0; p < 2; p++) {
+            for (var i = 0; i < buttons.length; i++) {
+                _jeEnsureBinding(buttons[i].id, p);
+            }
         }
 
         if (_jeIsN64()) {
             [4, 5, 6, 7].forEach(function (i) {
-                if (_jeBindings[i] && _jeBindings[i].gp2 && _jeBindings[i].gp2.indexOf('LEFT_STICK') !== -1) {
-                    _jeBindings[i].gp2 = '';
+                for (var p = 0; p < 2; p++) {
+                    if (_jePlayerBindings[p] && _jePlayerBindings[p][i] && _jePlayerBindings[p][i].gp2 && _jePlayerBindings[p][i].gp2.indexOf('LEFT_STICK') !== -1) {
+                        _jePlayerBindings[p][i].gp2 = '';
+                    }
                 }
             });
         }
     }
     _jeLoadBindings(null);
+
+    function _jeDisableEjsControls() {
+        var e = window.EJS_emulator;
+        if (!e) return;
+        if (e.controls) {
+            for (var p = 0; p < 4; p++) {
+                var ejsControls = e.controls[p];
+                if (ejsControls) {
+                    Object.keys(ejsControls).forEach(function (k) {
+                        if (ejsControls[k] && typeof ejsControls[k] === 'object') {
+                            ejsControls[k].value = 0;
+                            ejsControls[k].value2 = '';
+                            if (ejsControls[k].default_value !== undefined) ejsControls[k].default_value = 0;
+                            if (ejsControls[k].default_value2 !== undefined) ejsControls[k].default_value2 = '';
+                        }
+                    });
+                }
+            }
+        }
+        if (typeof e.keyChange === 'function' && !e.keyChange.__jePatched) {
+            e.keyChange = function () {};
+            e.keyChange.__jePatched = true;
+        }
+    }
+
+    // Apply live dynamic bindings into running engine without page reload
+    function _jeApplyNewBindings(newPlayerMap) {
+        if (!newPlayerMap || typeof newPlayerMap !== 'object') return;
+        try {
+            var isMulti = newPlayerMap['0'] && typeof newPlayerMap['0'] === 'object' && newPlayerMap['0'].kb1 === undefined && newPlayerMap['0'].gp1 === undefined;
+            if (isMulti) {
+                _jePlayerBindings = JSON.parse(JSON.stringify(newPlayerMap));
+            } else {
+                _jePlayerBindings = {
+                    0: JSON.parse(JSON.stringify(newPlayerMap)),
+                    1: _jeGetDefaultBindingsForPlayer(1)
+                };
+            }
+            _jeBindings = _jePlayerBindings[0] || {};
+            window._jePlayerBindings = _jePlayerBindings;
+            window._jeBindings = _jeBindings;
+
+            var buttons = getActiveInputButtons();
+            for (var p = 0; p < 2; p++) {
+                for (var i = 0; i < buttons.length; i++) {
+                    _jeEnsureBinding(buttons[i].id, p);
+                }
+            }
+
+            // Clear EJS internal controls so they never execute cleared or default inputs
+            _jeDisableEjsControls();
+
+            // Release any held simulation inputs in the gameManager
+            var g = gm();
+            if (g && typeof g.simulateInput === 'function') {
+                for (var pl = 0; pl < 4; pl++) {
+                    for (var bi = 0; bi < buttons.length; bi++) {
+                        try { g.simulateInput(pl, buttons[bi].id, 0); } catch (_) {}
+                    }
+                }
+            }
+
+            // Clear debounce simulation states and keyboard down states on rebind
+            _jeGpActiveState = {};
+            _jeSimulatedState = {};
+            _jeComboTriggered = {};
+            _jeKbDown = {};
+            console.log('[JellyEmu Input] Live bindings updated in running engine:', _jePlayerBindings);
+        } catch (e) {
+            console.error('[JellyEmu Input] Error applying live bindings:', e);
+        }
+    }
+    window._jeApplyNewBindings = _jeApplyNewBindings;
+
+    window.addEventListener('jellyemu:bindings-changed', function (ev) {
+        if (ev && ev.detail) {
+            _jeApplyNewBindings(ev.detail);
+        } else if (window._jePlayerBindings) {
+            _jeApplyNewBindings(window._jePlayerBindings);
+        }
+    });
 
     if (userId) {
         var prefHeaders = {};
@@ -360,7 +750,7 @@
         jeFetch('/jellyemu/prefs/' + userId + '/effective?itemId=' + cItemId + '&platform=' + encodeURIComponent(platformQuery))
             .then(function (r) { if (r.ok) return r.json(); })
             .then(function (data) {
-                if (data && (data.jeBindings || data.controls)) {
+                if (data && (data.jeBindings || data.controls || data.playerBindings)) {
                     _jeLoadBindings(data);
                     if (document.getElementById('je-tab-kb')) {
                         buildKeyboardBinds();
@@ -409,52 +799,116 @@
     _jeSyncSchemesFromBackend();
 
     var _jeSimulatedState = {};
+    var _jeHoldTimers = {};
+    var _jeHoldActive = {};
 
-    // - simulateInput bridge -
-    function _jeSimulate(idx, pressed) {
-        if (idx >= 24) { if (pressed) _jeHotkeyAction(idx); return; }
-        var g = gm();
-        if (!g) { console.warn('[JellyEmu Input] gm() is null'); return; }
-        if (typeof g.simulateInput !== 'function') { console.warn('[JellyEmu Input] simulateInput not a function'); return; }
-
-        var boolPressed = !!pressed;
-        if (_jeSimulatedState[idx] === boolPressed) {
+    function _jeExecuteInput(idx, pressed, playerIdx) {
+        if (idx >= 24) {
+            if (pressed) _jeHotkeyAction(idx);
             return;
         }
-        _jeSimulatedState[idx] = boolPressed;
+        var g = gm();
+        if (!g) { return; }
+        if (typeof g.simulateInput !== 'function') { return; }
+
+        var boolPressed = !!pressed;
+        var simKey = playerIdx + ':' + idx;
+        if (_jeSimulatedState[simKey] === boolPressed) {
+            return;
+        }
+        _jeSimulatedState[simKey] = boolPressed;
 
         if (_isInputWindowOpen()) {
             var mapName = getActiveInputMap()[idx] || ('ID ' + idx);
-            console.log('[JellyEmu Input] _jeSimulate | Index:', idx, '(' + mapName + ') | Pressed:', boolPressed);
+            console.log('[JellyEmu Input] _jeExecuteInput | P' + (playerIdx + 1) + ' Index:', idx, '(' + mapName + ') | Pressed:', boolPressed);
         }
 
         var isAnalog = (idx >= 16 && idx <= 23);
         var simVal = boolPressed ? (isAnalog ? 32767 : 1) : 0;
 
-        // If in netplay as guest, route input directly over low-latency WebRTC DataChannel
-        if (typeof window._jeSendNetplayInput === 'function' && window._jeSendNetplayInput(idx, simVal)) {
+        if (typeof window._jeSendNetplayInput === 'function' && window._jeSendNetplayInput(idx, simVal, playerIdx)) {
             return;
         }
 
         try {
-            g.simulateInput(0, idx, simVal);
+            g.simulateInput(playerIdx, idx, simVal);
         } catch (e) {
             console.warn('[JellyEmu Input] simulateInput error:', e);
         }
     }
 
-    function _jeFindBindingsForGp(gpStr) {
+    // - simulateInput bridge with Multi-Player, Hold (duration), and Combo support -
+    function _jeSimulate(idx, pressed, playerIdx) {
+        playerIdx = (typeof playerIdx === 'number') ? playerIdx : 0;
+        var allBinds = window._jePlayerBindings || _jePlayerBindings;
+        var pBinds = (allBinds && allBinds[playerIdx]) ? allBinds[playerIdx] : (window._jeBindings || _jeBindings);
+        var bind = pBinds ? pBinds[idx] : null;
+        var actType = (bind && bind.activation) ? bind.activation : 'press';
+        var holdSec = (bind && bind.holdDuration) ? bind.holdDuration : 5;
+        var timerKey = playerIdx + ':' + idx;
+
+        if (actType === 'hold') {
+            if (pressed) {
+                if (_jeHoldTimers[timerKey] || _jeHoldActive[timerKey]) return;
+                var holdMs = Math.max(500, holdSec * 1000);
+                if (_isInputWindowOpen() || idx >= 24) {
+                    console.log('[JellyEmu Input] Hold initiated for P' + (playerIdx + 1) + ' ID ' + idx + ' (' + holdSec + 's)...');
+                }
+                _jeHoldTimers[timerKey] = setTimeout(function () {
+                    delete _jeHoldTimers[timerKey];
+                    _jeHoldActive[timerKey] = true;
+                    if (_isInputWindowOpen() || idx >= 24) {
+                        console.log('[JellyEmu Input] Hold triggered for P' + (playerIdx + 1) + ' ID ' + idx + ' (' + holdSec + 's)');
+                    }
+                    _jeExecuteInput(idx, true, playerIdx);
+                    // For hotkeys, auto-release after trigger
+                    if (idx >= 24) {
+                        setTimeout(function () {
+                            delete _jeHoldActive[timerKey];
+                            _jeExecuteInput(idx, false, playerIdx);
+                        }, 120);
+                    }
+                }, holdMs);
+            } else {
+                if (_jeHoldTimers[timerKey]) {
+                    clearTimeout(_jeHoldTimers[timerKey]);
+                    delete _jeHoldTimers[timerKey];
+                    if (_isInputWindowOpen() || idx >= 24) {
+                        console.log('[JellyEmu Input] Hold cancelled for P' + (playerIdx + 1) + ' ID ' + idx + ' (released before ' + holdSec + 's)');
+                    }
+                }
+                if (_jeHoldActive[timerKey]) {
+                    delete _jeHoldActive[timerKey];
+                    _jeExecuteInput(idx, false, playerIdx);
+                }
+            }
+            return;
+        }
+
+        _jeExecuteInput(idx, pressed, playerIdx);
+    }
+
+    function _jeFindBindingsForGp(gpStr, playerIdx) {
+        playerIdx = (typeof playerIdx === 'number') ? playerIdx : 0;
         var results = [];
         if (gpStr === undefined || gpStr === null || gpStr === '') return results;
-        var str = String(gpStr);
+        var str = String(gpStr).toUpperCase();
+        var allBinds = window._jePlayerBindings || _jePlayerBindings;
+        var pBinds = (allBinds && allBinds[playerIdx]) ? allBinds[playerIdx] : (window._jeBindings || _jeBindings);
 
-        for (var idx in _jeBindings) {
-            var b = _jeBindings[idx];
+        for (var idx in pBinds) {
+            var b = pBinds[idx];
             if (!b) continue;
-            if (b.gp1 === str || b.gp2 === str) {
-                results.push(parseInt(idx, 10));
-            } else if (typeof gpStr === 'number' && (b.gp1 === _jeButtonLabel(gpStr) || b.gp2 === _jeButtonLabel(gpStr))) {
-                results.push(parseInt(idx, 10));
+            var numIdx = parseInt(idx, 10);
+            var g1 = b.gp1 ? String(b.gp1).toUpperCase() : '';
+            var g2 = b.gp2 ? String(b.gp2).toUpperCase() : '';
+            if (g1 === str || g2 === str) {
+                results.push(numIdx);
+            } else if (typeof gpStr === 'number') {
+                var btnLbl = _jeButtonLabel(gpStr).toUpperCase();
+                if (g1 === btnLbl || g2 === btnLbl) {
+                    results.push(numIdx);
+                }
             }
         }
         return results;
@@ -469,12 +923,23 @@
         var kc = ev.keyCode;
         if (_jeKbDown[kc]) return;
         _jeKbDown[kc] = true;
-        for (var idx in _jeBindings) {
-            var b = _jeBindings[idx];
-            if (!b) continue;
-            if (b.kb1 === kc || b.kb2 === kc) {
-                ev.preventDefault();
-                _jeSimulate(parseInt(idx, 10), true);
+
+        var allBinds = window._jePlayerBindings || _jePlayerBindings;
+        for (var pIdx in allBinds) {
+            var numP = parseInt(pIdx, 10);
+            var pBinds = allBinds[numP];
+            if (!pBinds) continue;
+            for (var idx in pBinds) {
+                var b = pBinds[idx];
+                if (!b) continue;
+                if (b.kb1 === kc || b.kb2 === kc) {
+                    if (b.activation === 'combo' && b.kb1 && b.kb2) {
+                        if (!_jeKbDown[b.kb1] || !_jeKbDown[b.kb2]) continue;
+                    }
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    _jeSimulate(parseInt(idx, 10), true, numP);
+                }
             }
         }
     }, true);
@@ -482,10 +947,21 @@
     document.addEventListener('keyup', function (ev) {
         var kc = ev.keyCode;
         _jeKbDown[kc] = false;
-        for (var idx in _jeBindings) {
-            var b = _jeBindings[idx];
-            if (!b) continue;
-            if (b.kb1 === kc || b.kb2 === kc) _jeSimulate(parseInt(idx, 10), false);
+
+        var allBinds = window._jePlayerBindings || _jePlayerBindings;
+        for (var pIdx in allBinds) {
+            var numP = parseInt(pIdx, 10);
+            var pBinds = allBinds[numP];
+            if (!pBinds) continue;
+            for (var idx in pBinds) {
+                var b = pBinds[idx];
+                if (!b) continue;
+                if (b.kb1 === kc || b.kb2 === kc) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    _jeSimulate(parseInt(idx, 10), false, numP);
+                }
+            }
         }
     }, true);
 
@@ -529,18 +1005,20 @@
         return parts.length > 0;
     }
 
-    function _jeHandleAxisSimulation(label, isPressed) {
+    function _jeHandleAxisSimulation(label, isPressed, padPlayerIdx) {
+        padPlayerIdx = (typeof padPlayerIdx === 'number') ? padPlayerIdx : 0;
+        var stateKey = padPlayerIdx + ':' + label;
         if (isPressed) {
-            if (!_jeGpActiveState[label]) {
-                _jeGpActiveState[label] = true;
-                var binds = _jeFindBindingsForGp(label);
-                binds.forEach(function (idx) { _jeSimulate(idx, true); });
+            if (!_jeGpActiveState[stateKey]) {
+                _jeGpActiveState[stateKey] = true;
+                var binds = _jeFindBindingsForGp(label, padPlayerIdx);
+                binds.forEach(function (idx) { _jeSimulate(idx, true, padPlayerIdx); });
             }
         } else {
-            if (_jeGpActiveState[label]) {
-                _jeGpActiveState[label] = false;
-                var binds = _jeFindBindingsForGp(label);
-                binds.forEach(function (idx) { _jeSimulate(idx, false); });
+            if (_jeGpActiveState[stateKey]) {
+                _jeGpActiveState[stateKey] = false;
+                var binds = _jeFindBindingsForGp(label, padPlayerIdx);
+                binds.forEach(function (idx) { _jeSimulate(idx, false, padPlayerIdx); });
             }
         }
     }
@@ -558,35 +1036,42 @@
         listen.bk.classList.remove('je-listening');
 
         var finalComboStr = (listen.maxCombo && listen.maxCombo.length > 0) ? listen.maxCombo.join('+') : '';
+        var playerIdx = (typeof listen.playerIdx === 'number') ? listen.playerIdx : 0;
         if (finalComboStr) {
-            var bind = _jeEnsureBinding(listen.idx);
+            var bind = _jeEnsureBinding(listen.idx, playerIdx);
             bind[listen.field] = finalComboStr;
             listen.bk.textContent = _jeGpName(finalComboStr);
             _jeSyncBindingsToServer();
         } else {
-            var currBind = _jeEnsureBinding(listen.idx);
+            var currBind = _jeEnsureBinding(listen.idx, playerIdx);
             listen.bk.textContent = _jeGpName(currBind[listen.field]);
         }
     }
 
     function _jePollRawGamepads() {
-        var pads = [];
+        var rawPads = [];
         if (navigator.getGamepads) {
-            try { pads = navigator.getGamepads() || []; } catch (e) {}
+            try { rawPads = navigator.getGamepads() || []; } catch (e) {}
         } else if (navigator.webkitGetGamepads) {
-            try { pads = navigator.webkitGetGamepads() || []; } catch (e) {}
+            try { rawPads = navigator.webkitGetGamepads() || []; } catch (e) {}
+        }
+
+        var activePads = [];
+        for (var pi = 0; pi < rawPads.length; pi++) {
+            if (rawPads[pi] && rawPads[pi].connected) {
+                activePads.push(rawPads[pi]);
+            }
         }
 
         // Active Gamepad Remap Listener (Supports single button, stick axis, & multi-button combos)
         if (_jeActiveGpListen) {
-            var currentlyHeld = [];
-            for (var g = 0; g < pads.length; g++) {
-                var p = pads[g];
-                if (!p || !p.connected) continue;
-
-                var bCount = p.buttons ? p.buttons.length : 0;
+            var listen = _jeActiveGpListen;
+            var targetPad = activePads[listen.playerIdx];
+            if (targetPad) {
+                var currentlyHeld = [];
+                var bCount = targetPad.buttons ? targetPad.buttons.length : 0;
                 for (var bIdx = 0; bIdx < bCount; bIdx++) {
-                    var bObj = p.buttons[bIdx];
+                    var bObj = targetPad.buttons[bIdx];
                     var isP = (typeof bObj === 'object' && bObj !== null) ? (!!bObj.pressed || bObj.value > 0.4) : (bObj > 0.4);
                     if (isP) {
                         var bLabel = _jeButtonLabel(bIdx);
@@ -596,10 +1081,10 @@
                     }
                 }
 
-                var aCount = p.axes ? p.axes.length : 0;
-                var initAArr = _jeActiveGpListen.initialAxes && _jeActiveGpListen.initialAxes[p.index];
+                var aCount = targetPad.axes ? targetPad.axes.length : 0;
+                var initAArr = listen.initialAxes && listen.initialAxes[targetPad.index];
                 for (var aIdx = 0; aIdx < aCount; aIdx++) {
-                    var aVal = p.axes[aIdx];
+                    var aVal = targetPad.axes[aIdx];
                     var baseA = (initAArr && initAArr[aIdx] !== undefined) ? initAArr[aIdx] : 0;
                     if (Math.abs(aVal - baseA) > 0.45) {
                         var aName = _jeAxisLabel(aIdx, aVal - baseA);
@@ -608,33 +1093,40 @@
                         }
                     }
                 }
-            }
 
-            var listen = _jeActiveGpListen;
-            if (currentlyHeld.length > 0) {
-                if (currentlyHeld.length > (listen.maxCombo ? listen.maxCombo.length : 0)) {
-                    listen.maxCombo = currentlyHeld.slice();
-                    listen.bk.textContent = _jeGpName(listen.maxCombo.join('+'));
+                if (currentlyHeld.length > 0) {
+                    if (currentlyHeld.length > (listen.maxCombo ? listen.maxCombo.length : 0)) {
+                        listen.maxCombo = currentlyHeld.slice();
+                        listen.bk.textContent = _jeGpName(listen.maxCombo.join('+'));
+                    }
+                    if (listen.commitTimer) {
+                        clearTimeout(listen.commitTimer);
+                        listen.commitTimer = null;
+                    }
+                } else if (listen.maxCombo && listen.maxCombo.length > 0 && !listen.commitTimer) {
+                    listen.commitTimer = setTimeout(function () {
+                        _jeCommitGpListen();
+                    }, 150);
                 }
-                if (listen.commitTimer) {
-                    clearTimeout(listen.commitTimer);
-                    listen.commitTimer = null;
-                }
-            } else if (listen.maxCombo && listen.maxCombo.length > 0 && !listen.commitTimer) {
-                listen.commitTimer = setTimeout(function () {
-                    _jeCommitGpListen();
-                }, 150);
             }
         }
 
-        for (var gi = 0; gi < pads.length; gi++) {
-            var gp = pads[gi];
+        for (var gi = 0; gi < activePads.length; gi++) {
+            var gp = activePads[gi];
             if (!gp || !gp.connected) continue;
 
             if (!_jeRawGpPrevButtons[gp.index]) _jeRawGpPrevButtons[gp.index] = {};
             if (!_jeRawGpPrevAxes[gp.index]) _jeRawGpPrevAxes[gp.index] = {};
 
-            // 1. Process Buttons
+            // Strict 1-to-1 physical controller assignment for local multiplayer
+            // activePads[0] is Player 1 (padPlayerIdx = 0), activePads[1] is Player 2 (padPlayerIdx = 1)
+            var padPlayerIdx = gi;
+            if (padPlayerIdx >= 2) {
+                // JellyEmu currently supports 2 local players
+                continue;
+            }
+
+            // Process buttons
             var buttonsCount = gp.buttons ? gp.buttons.length : 0;
             for (var bi = 0; bi < buttonsCount; bi++) {
                 var btn = gp.buttons[bi];
@@ -654,25 +1146,26 @@
                     _jeRawGpPrevButtons[gp.index][bi] = pressed;
                     var label = _jeButtonLabel(bi);
                     if (_isInputWindowOpen()) {
-                        console.log('[JellyEmu Gamepad RAW] Pad #' + gp.index + ' (' + gp.id + ') Button ' + bi + ' [' + label + '] ' + (pressed ? 'PRESSED' : 'RELEASED') + ' (val: ' + val.toFixed(2) + ')');
+                        console.log('[JellyEmu Gamepad RAW] Pad #' + gp.index + ' (' + gp.id + ') P' + (padPlayerIdx + 1) + ' Button ' + bi + ' [' + label + '] ' + (pressed ? 'PRESSED' : 'RELEASED') + ' (val: ' + val.toFixed(2) + ')');
                     }
 
                     // If not mapping, dispatch to gameplay simulation
                     if (!_jeActiveGpListen) {
-                        var matched = _jeFindBindingsForGp(label);
+                        var matched = _jeFindBindingsForGp(label, padPlayerIdx);
                         if (matched.length === 0) {
-                            matched = _jeFindBindingsForGp(bi);
+                            matched = _jeFindBindingsForGp(bi, padPlayerIdx);
                         }
                         if (matched.length > 0) {
+                            var stateKey = padPlayerIdx + ':' + label;
                             if (pressed) {
-                                if (!_jeGpActiveState[label]) {
-                                    _jeGpActiveState[label] = true;
-                                    matched.forEach(function (idx) { _jeSimulate(idx, true); });
+                                if (!_jeGpActiveState[stateKey]) {
+                                    _jeGpActiveState[stateKey] = true;
+                                    matched.forEach(function (idx) { _jeSimulate(idx, true, padPlayerIdx); });
                                 }
                             } else {
-                                if (_jeGpActiveState[label]) {
-                                    _jeGpActiveState[label] = false;
-                                    matched.forEach(function (idx) { _jeSimulate(idx, false); });
+                                if (_jeGpActiveState[stateKey]) {
+                                    _jeGpActiveState[stateKey] = false;
+                                    matched.forEach(function (idx) { _jeSimulate(idx, false, padPlayerIdx); });
                                 }
                             }
                         }
@@ -680,7 +1173,7 @@
                 }
             }
 
-            // 2. Process Axes
+            // Process axes
             var axesCount = gp.axes ? gp.axes.length : 0;
             for (var ai = 0; ai < axesCount; ai++) {
                 var aVal = gp.axes[ai];
@@ -703,7 +1196,7 @@
                         console.log('[JellyEmu Gamepad RAW] Pad #' + gp.index + ' Axis ' + ai + ' [' + posLabel + '] ' + (isMovedPos ? 'MOVED' : 'RELEASED') + ' (val: ' + aVal.toFixed(2) + ')');
                     }
                     if (!_jeActiveGpListen) {
-                        _jeHandleAxisSimulation(posLabel, isMovedPos);
+                        _jeHandleAxisSimulation(posLabel, isMovedPos, padPlayerIdx);
                     }
                 }
 
@@ -713,16 +1206,17 @@
                         console.log('[JellyEmu Gamepad RAW] Pad #' + gp.index + ' Axis ' + ai + ' [' + negLabel + '] ' + (isMovedNeg ? 'MOVED' : 'RELEASED') + ' (val: ' + aVal.toFixed(2) + ')');
                     }
                     if (!_jeActiveGpListen) {
-                        _jeHandleAxisSimulation(negLabel, isMovedNeg);
+                        _jeHandleAxisSimulation(negLabel, isMovedNeg, padPlayerIdx);
                     }
                 }
             }
-            // Check Hotkey combos (e.g. EXIT GAME combos like SELECT+START or single hotkey button)
-            if (!_jeActiveGpListen) {
-                for (var hIdx in _jeBindings) {
+            // Check Hotkey combos (e.g. EXIT GAME combos like SELECT+START or single hotkey button) on primary controller
+            if (!_jeActiveGpListen && padPlayerIdx === 0) {
+                var hotkeyBinds = window._jeBindings || _jeBindings;
+                for (var hIdx in hotkeyBinds) {
                     var numIdx = parseInt(hIdx, 10);
                     if (numIdx < 24) continue;
-                    var hBind = _jeBindings[numIdx];
+                    var hBind = hotkeyBinds[numIdx];
                     if (!hBind) continue;
 
                     ['gp1', 'gp2'].forEach(function (gField) {
@@ -755,21 +1249,10 @@
             0: {}, 1: {}, 2: {}, 3: {}
         };
 
-        function _jeDisableEjsControls() {
-            var e = window.EJS_emulator;
-            if (!e) return;
-            var ejsControls = e.controls && e.controls[0];
-            if (ejsControls) {
-                Object.keys(ejsControls).forEach(function (k) {
-                    if (ejsControls[k] && ejsControls[k].value2 !== undefined) {
-                        ejsControls[k].value2 = '';
-                    }
-                });
-            }
-        }
         _jeDisableEjsControls();
         setTimeout(_jeDisableEjsControls, 500);
         setTimeout(_jeDisableEjsControls, 1500);
+        setTimeout(_jeDisableEjsControls, 3000);
 
         function _jeApplyVirtualControls(attemptsLeft) {
             var e = emu();
@@ -809,11 +1292,11 @@
                 scope: 'system',
                 targetId: targetConsole,
                 preferences: {
-                    controls: JSON.stringify(_jeBindings),
-                    jeBindings: JSON.stringify(_jeBindings)
+                    controls: JSON.stringify(_jePlayerBindings),
+                    jeBindings: JSON.stringify(_jePlayerBindings)
                 },
-                controls: JSON.stringify(_jeBindings),
-                jeBindings: JSON.stringify(_jeBindings)
+                controls: JSON.stringify(_jePlayerBindings),
+                jeBindings: JSON.stringify(_jePlayerBindings)
             };
             jeFetch(url, {
                 method: 'POST',
@@ -1075,7 +1558,8 @@
     }
 
     // - Keyboard listen -
-    function _jeListenKeyboard(idx, field, row) {
+    function _jeListenKeyboard(idx, field, row, playerIdx) {
+        playerIdx = (typeof playerIdx === 'number') ? playerIdx : 0;
         var col = field === 'kb1' ? 1 : 2;
         var bk  = row.children[col];
         if (!bk || bk.classList.contains('je-listening')) return;
@@ -1085,7 +1569,7 @@
             ev.preventDefault(); ev.stopPropagation();
             document.removeEventListener('keydown', onKey, true);
             bk.classList.remove('je-listening');
-            var bind = _jeEnsureBinding(idx);
+            var bind = _jeEnsureBinding(idx, playerIdx);
             if (ev.keyCode === 27) { bk.textContent = _jeKeyName(bind[field]); return; }
             bind[field] = ev.keyCode;
             bk.textContent = _jeKeyName(ev.keyCode);
@@ -1095,7 +1579,8 @@
     }
 
     // - Gamepad listen (Uses direct raw Gamepad poller) -
-    function _jeListenGamepad(idx, field, row) {
+    function _jeListenGamepad(idx, field, row, playerIdx) {
+        playerIdx = (typeof playerIdx === 'number') ? playerIdx : 0;
         var col = field === 'gp1' ? 1 : 2;
         var bk  = row.children[col];
         if (!bk || bk.classList.contains('je-listening')) return;
@@ -1105,7 +1590,7 @@
             if (_jeActiveGpListen.commitTimer) clearTimeout(_jeActiveGpListen.commitTimer);
             clearTimeout(_jeActiveGpListen.timeoutId);
             _jeActiveGpListen.bk.classList.remove('je-listening');
-            var prevBind = _jeEnsureBinding(_jeActiveGpListen.idx);
+            var prevBind = _jeEnsureBinding(_jeActiveGpListen.idx, _jeActiveGpListen.playerIdx);
             _jeActiveGpListen.bk.textContent = _jeGpName(prevBind[_jeActiveGpListen.field]);
             _jeActiveGpListen = null;
         }
@@ -1130,6 +1615,7 @@
 
         _jeActiveGpListen = {
             idx: idx,
+            playerIdx: playerIdx,
             field: field,
             row: row,
             bk: bk,
@@ -1138,7 +1624,7 @@
             maxCombo: [],
             commitTimer: null
         };
-        console.log('[JellyEmu Gamepad] Listening for raw input / combinations on Action ID ' + idx + ' (' + field + ')...');
+        console.log('[JellyEmu Gamepad] Listening for raw input / combinations on Action ID ' + idx + ' (' + field + ') for Player ' + (playerIdx + 1) + '...');
     }
 
     // - Virtual gamepad toggles -

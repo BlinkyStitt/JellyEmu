@@ -52,6 +52,7 @@ namespace JellyEmu.Controllers
             const string contentType = "application/javascript; charset=utf-8";
             Response.ContentType = contentType;
             Response.Headers["Cross-Origin-Resource-Policy"] = "cross-origin";
+            Response.Headers["Cache-Control"] = "public, max-age=86400";
 
             if (_pico8Manager.IsReady)
             {
@@ -103,6 +104,7 @@ namespace JellyEmu.Controllers
             const string contentType = "application/javascript; charset=utf-8";
             Response.ContentType = contentType;
             Response.Headers["Cross-Origin-Resource-Policy"] = "cross-origin";
+            Response.Headers["Cache-Control"] = "public, max-age=86400";
 
             if (_threeJsManager.IsReady)
             {
@@ -143,6 +145,20 @@ namespace JellyEmu.Controllers
         /// Serves EmulatorJS assets from local cache (if downloaded) or proxies from CDN.
         /// Path: GET /jellyemu/ejs/{*path}
         /// </summary>
+        [HttpGet("/emulatorjs-cores/{channel}/data/{*path}")]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        public Task<IActionResult> EjsCoreProxy(string channel, string path,
+            [FromServices] IHttpClientFactory httpClientFactory)
+            => EjsAsset(path, httpClientFactory);
+
+        [HttpGet("/compression/{fileName}")]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        public Task<IActionResult> EjsCompressionProxy(string fileName,
+            [FromServices] IHttpClientFactory httpClientFactory)
+            => EjsAsset($"compression/{fileName}", httpClientFactory);
+
         [HttpGet("/jellyemu/ejs/{*path}")]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status404NotFound)]
@@ -173,6 +189,7 @@ namespace JellyEmu.Controllers
 
             Response.ContentType = contentType;
             Response.Headers["Cross-Origin-Resource-Policy"] = "cross-origin";
+            Response.Headers["Cache-Control"] = "public, max-age=86400";
 
             if (path.Equals("cores/azahar-thread-legacy-wasm.data", StringComparison.OrdinalIgnoreCase) ||
                 path.Equals("cores/azahar-legacy-wasm.data", StringComparison.OrdinalIgnoreCase))
@@ -210,7 +227,24 @@ namespace JellyEmu.Controllers
                     return NotFound();
                 }
 
-                return File(await cdnResponse.Content.ReadAsByteArrayAsync(), contentType);
+                var bytes = await cdnResponse.Content.ReadAsByteArrayAsync();
+                if (!string.IsNullOrWhiteSpace(_ejsManager.LocalRoot))
+                {
+                    try
+                    {
+                        var localPath = Path.Combine(_ejsManager.LocalRoot, path.Replace('/', Path.DirectorySeparatorChar));
+                        var dir = Path.GetDirectoryName(localPath);
+                        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                        var tmpPath = $"{localPath}.{Guid.NewGuid():N}.tmp";
+                        await System.IO.File.WriteAllBytesAsync(tmpPath, bytes);
+                        System.IO.File.Move(tmpPath, localPath, overwrite: true);
+                    }
+                    catch (Exception cacheEx)
+                    {
+                        Logger.LogDebug(cacheEx, "[JellyEmu] Could not cache proxied EJS asset to disk: {Path}", path);
+                    }
+                }
+                return File(bytes, contentType);
             }
             catch (Exception ex)
             {
@@ -240,6 +274,7 @@ namespace JellyEmu.Controllers
         [HttpHead("/jellyemu/bios/file")]
         [HttpGet("/jellyemu/bios/file/{*filename}")]
         [HttpHead("/jellyemu/bios/file/{*filename}")]
+        [Authorize]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status404NotFound)]
         public IActionResult GetBiosFile([FromQuery] string? name, string? filename = null)
@@ -283,12 +318,100 @@ namespace JellyEmu.Controllers
         /// Path: GET /jellyemu/bios/list
         /// </summary>
         [HttpGet("/jellyemu/bios/list")]
+        [Authorize]
         [ProducesResponseType(StatusCodes.Status200OK)]
         public IActionResult GetBiosList()
         {
             var biosFolder = _biosService.GetBiosDirectory();
             var list = _biosService.ListInstalledBios();
             return Ok(new { directory = biosFolder, items = list, total = list.Count });
+        }
+
+        /// <summary>
+        /// Returns the complete database of systems and BIOS requirements matched against installed files on disk.
+        /// Path: GET /jellyemu/bios/status
+        /// </summary>
+        [HttpGet("/jellyemu/bios/status")]
+        [Authorize]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        public IActionResult GetBiosStatus()
+        {
+            var biosFolder = _biosService.GetBiosDirectory();
+            var installed = _biosService.ListInstalledBios();
+            var installedByMd5 = installed
+                .Where(i => !string.IsNullOrEmpty(i.Md5))
+                .GroupBy(i => i.Md5, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+            var installedByName = installed
+                .Where(i => !string.IsNullOrEmpty(i.FileName))
+                .GroupBy(i => i.FileName, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+            var activeBios = Plugin.Instance?.Configuration.ActiveBios ?? new(StringComparer.OrdinalIgnoreCase);
+
+            var entries = LibretroSystemDatabase.Instance.Entries;
+            var groups = entries
+                .GroupBy(e => !string.IsNullOrWhiteSpace(e.PlatformTag) ? e.PlatformTag : e.RawSystem)
+                .OrderBy(g => g.Key)
+                .Select(g =>
+                {
+                    var systemName = g.Key;
+                    activeBios.TryGetValue(systemName, out var currentActive);
+
+                    var files = g
+                        .GroupBy(f => f.FileNameOnly, StringComparer.OrdinalIgnoreCase)
+                        .Select(fg =>
+                        {
+                            var f = fg.First();
+                            bool isFound = false;
+                            string status = "Missing";
+                            string? activePath = null;
+
+                            if (!string.IsNullOrEmpty(f.Md5) && installedByMd5.TryGetValue(f.Md5, out var instByMd5))
+                            {
+                                isFound = true;
+                                status = instByMd5.Status;
+                                activePath = instByMd5.RelativePath;
+                            }
+                            else if (installedByName.TryGetValue(f.FileNameOnly, out var instByName))
+                            {
+                                isFound = true;
+                                status = instByName.Status;
+                                activePath = instByName.RelativePath;
+                            }
+
+                            return new
+                            {
+                                filename = f.FileNameOnly,
+                                description = !string.IsNullOrWhiteSpace(f.Name) && f.Name != f.FileNameOnly ? f.Name : f.RawSystem,
+                                md5 = f.Md5,
+                                sha1 = f.Sha1,
+                                size = f.Size,
+                                found = isFound,
+                                status = status,
+                                activePath = activePath
+                            };
+                        })
+                        .OrderBy(f => f.filename)
+                        .ToList();
+
+                    return new
+                    {
+                        system = systemName,
+                        rawSystem = g.FirstOrDefault()?.RawSystem ?? systemName,
+                        activeAssignment = currentActive,
+                        files = files
+                    };
+                })
+                .ToList();
+
+            return Ok(new
+            {
+                directory = biosFolder,
+                installedCount = installed.Count,
+                systems = groups
+            });
         }
 
         /// <summary>

@@ -1,6 +1,7 @@
 using JellyEmu.Services;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Library;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 
@@ -20,6 +21,7 @@ namespace JellyEmu.Controllers
         }
 
         /// <summary>Lists every file needed to launch a single-ROM game without the server.</summary>
+        [Authorize]
         [HttpGet("/jellyemu/offline/{itemId}/manifest")]
         public IActionResult DownloadManifest(string itemId, [FromQuery] string userId, [FromQuery] string? core)
         {
@@ -27,14 +29,17 @@ namespace JellyEmu.Controllers
             if (!VerifyUser(userId)) return Forbid();
             var item = LibraryManager.GetItemById(itemId);
             if (item == null || string.IsNullOrEmpty(item.Path)) return NotFound();
+            if (!VerifyItemAccess(item)) return Forbid();
+
             var resolvedCore = ResolveCore(item, userId, core);
+            var extension = Path.GetExtension(item.Path).ToLowerInvariant();
             if (string.IsNullOrEmpty(resolvedCore) || resolvedCore is "play" or "pico8" ||
-                item.Path?.EndsWith(".j3u", StringComparison.OrdinalIgnoreCase) == true)
+                extension is ".cue" or ".m3u" or ".j3u" || Directory.Exists(item.Path))
                 return UnprocessableEntity("Offline downloads require a single-ROM EmulatorJS game.");
             if (!EjsManager.IsReady) return Conflict("Emulator files are still downloading on the server. Try again later.");
 
             var files = GetRuntimeFiles(EjsManager.LocalRoot, resolvedCore);
-            if (!files.Any(p => p.StartsWith("cores/", StringComparison.Ordinal) && p.EndsWith(".data")))
+            if (!files.Any(p => p.StartsWith("cores/", StringComparison.Ordinal) && p.EndsWith(".data", StringComparison.Ordinal)))
                 return Conflict("The selected emulator core is missing from the server.");
             var runtimeRoot = ToAppUrl("jellyemu/ejs/");
             var runtimeUrls = files.Select(p => runtimeRoot +

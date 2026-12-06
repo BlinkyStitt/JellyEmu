@@ -1,6 +1,5 @@
 <div align="center">
-  <img src="assets/jellyemu.svg" alt="JellyEmu Logo" width="120" />
-  <h1>JellyEmu</h1>
+  <img src="assets/jellyemu-github-banner.jpg" alt="JellyEmu Logo" />
   <p>A plugin for jellyfin (10.11.x - 12) to import, manage, play and share your games with users.</p>
   <p><sub>Now with Romm integration, pico-8, VR/AR, <a href="https://github.com/Jellyfin-PG/JellyEmu-HomeAssistant-Plugin">HomeAssistant</a>, RetroArch, NetPlay, and <a href="https://github.com/Jellyfin-PG/JellyEmu-Playnite">Playnite</a> support.</sub></p>
 </div>
@@ -26,8 +25,8 @@
     <img src="https://img.shields.io/github/actions/workflow/status/Jellyfin-PG/JellyEmu/codeql.yml?branch=main&label=CodeQL%20Security" alt="CodeQL Status" />
   </a>
 
-  <a href="https://discord.gg/v7P9CAvCKZ">
-    <img src="https://img.shields.io/badge/Discord-Join%20Server-5865F2?logo=discord&logoColor=white" />
+  <a href="https://groups.google.com/u/1/g/jellyemu">
+    <img src="https://img.shields.io/badge/Google%20Groups-Join%20Community-4285F4?logo=google&logoColor=white" alt="Google Groups" />
   </a>
 </p>
 

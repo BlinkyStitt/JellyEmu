@@ -10,9 +10,9 @@
     <!-- Plugin Metadata Start -->
     <AssemblyName>JellyEmu</AssemblyName>
     <RootNamespace>JellyEmu</RootNamespace>
-    <Version>0.9.2.4</Version>
-    <AssemblyVersion>0.9.2.4</AssemblyVersion>
-    <FileVersion>0.9.2.4</FileVersion>
+    <Version>0.9.5.3</Version>
+    <AssemblyVersion>0.9.5.3</AssemblyVersion>
+    <FileVersion>0.9.5.3</FileVersion>
     <Authors>Jellyfin-PG</Authors>
     <RepositoryUrl>https://github.com/Jellyfin-PG/JellyEmu</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
@@ -21,13 +21,12 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Jellyfin.Controller" Version="10.11.0" />
-    <PackageReference Include="Jellyfin.Model" Version="10.11.0" />
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="9.0.0" />
-    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.12" />
-    <PackageReference Include="Scriban" Version="7.2.6" />
-    <PackageReference Include="SharpCompress" Version="0.48.1" />
-    <PackageReference Include="System.Text.Encodings.Web" Version="9.0.0" />
+    <PackageReference Include="Jellyfin.Controller" Version="10.11.11" />
+    <PackageReference Include="Jellyfin.Model" Version="10.11.11" />
+    <PackageReference Include="LiteDB" Version="5.0.21" />
+    <PackageReference Include="Scriban" Version="7.6.1" />
+    <PackageReference Include="SharpCompress" Version="0.50.12" />
+    <PackageReference Include="System.Text.Encodings.Web" Version="9.0.23" />
   </ItemGroup>
 
   <ItemGroup>
@@ -40,6 +39,7 @@
     <EmbeddedResource Include="Configuration\tabs\*.html" />
     <EmbeddedResource Include="Configuration\js\*.js" />
     <!-- Templates -->
+    <EmbeddedResource Include="Templates\player.html" LogicalName="JellyEmu.Templates.player.html" />
     <EmbeddedResource Include="Templates\pico8.html" LogicalName="JellyEmu.Templates.pico8.html" />
     <EmbeddedResource Include="Templates\ejs.html" LogicalName="JellyEmu.Templates.ejs.html" />
     <EmbeddedResource Include="Templates\play.html" LogicalName="JellyEmu.Templates.play.html" />
@@ -59,14 +59,21 @@
     <EmbeddedResource Include="Web/jellyemu.utils.js" />
     <!-- Frontend Injection Modules -->
     <EmbeddedResource Include="Web/Injection/*" />
+    <!-- Frontend Compiled Dist Assets -->
+    <EmbeddedResource Include="Web/dist/**" />
     <!-- Resources -->
     <EmbeddedResource Include="Resources\system_bios.json" />
   </ItemGroup>
 
+  <Target Name="BuildFrontend" BeforeTargets="BeforeBuild;AssignTargetPaths;PrepareForBuild" Condition="Exists('frontend/package.json') And '$(SkipFrontendBuild)' != 'true'">
+    <Exec Command="npm run build" WorkingDirectory="frontend" />
+  </Target>
+
   <ItemGroup Condition="'$(Configuration)' == 'Debug'">
-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
-    <PackageReference Include="xunit" Version="2.9.2" />
-    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2">
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageReference Include="Moq" Version="4.21.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.1">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>

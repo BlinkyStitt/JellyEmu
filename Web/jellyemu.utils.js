@@ -9,6 +9,149 @@
     global.JellyEmu = global.JellyEmu || {};
     var JE = global.JellyEmu;
 
+    function formatGameSize(bytes) {
+        if (bytes >= 1e9) return (bytes / 1e9).toFixed(2) + ' GB';
+        if (bytes >= 1e6) return (bytes / 1e6).toFixed(1) + ' MB';
+        return Math.ceil(bytes / 1e3) + ' KB';
+    }
+
+    JE.downloadGame = async function (url, headers, responseType) {
+        const status = document.getElementById('je-loader-status');
+        const transfer = document.getElementById('je-loader-transfer');
+        const bar = transfer?.querySelector('progress');
+        const details = document.getElementById('je-loader-transfer-details');
+        if (status) status.textContent = 'Downloading game…';
+        if (transfer) transfer.hidden = false;
+        bar?.removeAttribute('value');
+        if (details) details.textContent = 'Waiting for data…';
+
+        let lastProgress = performance.now();
+        let sampleTime = lastProgress;
+        let sampleBytes = 0;
+        let bytesPerSecond = 0;
+        const idleTimer = setInterval(() => {
+            if (details && performance.now() - lastProgress >= 8000) {
+                details.textContent = 'Waiting for data…';
+                bytesPerSecond = 0;
+            }
+        }, 1000);
+
+        try {
+            return await new Promise((resolve, reject) => {
+                const request = new XMLHttpRequest();
+                request.open('GET', url);
+                request.responseType = responseType;
+                for (const [name, value] of Object.entries(headers)) {
+                    request.setRequestHeader(name, value);
+                }
+
+                request.onprogress = ({ loaded, total, lengthComputable }) => {
+                    if (loaded <= sampleBytes) return;
+                    lastProgress = performance.now();
+                    const elapsed = (lastProgress - sampleTime) / 1000;
+                    if (elapsed < 1 && sampleBytes !== 0) return;
+                    if (elapsed >= 1 && sampleBytes > 0 && elapsed < 8) {
+                        bytesPerSecond = (loaded - sampleBytes) / elapsed;
+                    }
+                    sampleTime = lastProgress;
+                    sampleBytes = loaded;
+
+                    if (!lengthComputable || total <= 0 || loaded > total) {
+                        bar?.removeAttribute('value');
+                        if (details) details.textContent = formatGameSize(loaded) + ' downloaded';
+                        return;
+                    }
+
+                    if (bar) {
+                        bar.max = total;
+                        bar.value = loaded;
+                    }
+                    if (details) {
+                        const percent = Math.floor(100 * loaded / total);
+                        const seconds = Math.ceil((total - loaded) / bytesPerSecond);
+                        let eta = '';
+                        if (Number.isFinite(seconds) && seconds > 0) {
+                            const minutes = Math.floor(seconds / 60);
+                            const remaining = minutes ? minutes + 'm ' + (seconds % 60) + 's' : seconds + 's';
+                            eta = ' · About ' + remaining + ' left';
+                        }
+                        details.textContent = percent + '% · ' + formatGameSize(loaded) + ' of ' + formatGameSize(total) + eta;
+                    }
+                };
+
+                request.onload = () => {
+                    if (request.status < 200 || request.status >= 300 || request.response === null) {
+                        reject(new Error('Game download failed (HTTP ' + request.status + ').'));
+                        return;
+                    }
+                    resolve(request.response);
+                };
+                request.onerror = () => reject(new Error('Connection lost while downloading the game.'));
+                request.onabort = () => reject(new Error('Game download cancelled.'));
+                request.send();
+            });
+        } finally {
+            clearInterval(idleTimer);
+            if (transfer) transfer.hidden = true;
+        }
+    };
+
+    /**
+     * Safely wraps navigator.wakeLock.request to prevent uncaught NotAllowedError exceptions
+     * (e.g. "The requesting page is not visible at PlatformEmscriptenDoSetWakeLock")
+     * from crashing Emscripten / WebAssembly runtimes or freezing the player UI.
+     */
+    try {
+        if (typeof navigator !== 'undefined' && 'wakeLock' in navigator && navigator.wakeLock && typeof navigator.wakeLock.request === 'function') {
+            var _origWakeLockRequest = navigator.wakeLock.request.bind(navigator.wakeLock);
+            var _createDummySentinel = function (type) {
+                var target = typeof EventTarget !== 'undefined' ? new EventTarget() : {};
+                var sentinel = Object.assign(target, {
+                    released: false,
+                    type: type || 'screen',
+                    onrelease: null,
+                    release: function () {
+                        sentinel.released = true;
+                        if (typeof sentinel.dispatchEvent === 'function') {
+                            try { sentinel.dispatchEvent(new Event('release')); } catch (e) { }
+                        }
+                        if (typeof sentinel.onrelease === 'function') {
+                            try { sentinel.onrelease(new Event('release')); } catch (e) { }
+                        }
+                        return Promise.resolve();
+                    }
+                });
+                return sentinel;
+            };
+
+            navigator.wakeLock.request = async function (type) {
+                if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+                    return _createDummySentinel(type);
+                }
+                try {
+                    return await _origWakeLockRequest(type);
+                } catch (err) {
+                    console.warn('[JellyEmu] Screen WakeLock request suppressed:', err && err.message ? err.message : err);
+                    return _createDummySentinel(type);
+                }
+            };
+        }
+
+        if (typeof global.addEventListener === 'function') {
+            global.addEventListener('unhandledrejection', function (ev) {
+                if (ev && ev.reason && (
+                    ev.reason.name === 'NotAllowedError' ||
+                    (typeof ev.reason.message === 'string' && ev.reason.message.toLowerCase().indexOf('wakelock') !== -1)
+                )) {
+                    ev.preventDefault();
+                    console.warn('[JellyEmu] Caught unhandled WakeLock rejection:', ev.reason);
+                }
+            });
+        }
+    } catch (e) {
+        // Ignore initialization errors
+    }
+
     /**
      * Resolves the active base URL (e.g. "/jellyfin" or "") from any available runtime source.
      * @returns {string}
@@ -174,6 +317,12 @@
     JE.toast = function (message, durationOrType) {
         if (!global.document || !global.document.body) return;
         var duration = typeof durationOrType === 'number' ? durationOrType : 2500;
+        var variant = typeof durationOrType === 'string' ? durationOrType : 'default';
+        try {
+            global.dispatchEvent(new CustomEvent('jellyemu:notify', {
+                detail: { message: message, duration: duration, variant: variant, icon: 'info' }
+            }));
+        } catch (_) {}
         var toast = global.document.createElement('div');
         toast.className = 'je-toast' + (typeof durationOrType === 'string' ? ' je-toast-' + durationOrType : '');
         toast.textContent = message;
