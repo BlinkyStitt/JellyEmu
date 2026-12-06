@@ -15,11 +15,77 @@
         return Math.ceil(bytes / 1e3) + ' KB';
     }
 
+    // Store a small set of recently played ROMs. The server is checked before
+    // every reuse; this cache is not an offline library or an authorization bypass.
+    const romCacheName = 'jellyemu-rom-v1';
+    const romCacheLimit = 8 * 1000 * 1000 * 1000;
+
+    async function romVersion(url, headers) {
+        const check = new URL(url, global.location.href);
+        check.searchParams.set('cacheVersion', 'true');
+        const response = await fetch(check.href, { method: 'HEAD', headers, cache: 'no-store' });
+        if (!response.ok) return null;
+        const version = response.headers.get('X-Rom-Version');
+        const size = Number(response.headers.get('X-Rom-Size'));
+        return version && Number.isSafeInteger(size) && size > 0 ? { version, size } : null;
+    }
+
+    async function romCacheKey(url, headers, version) {
+        const bytes = new TextEncoder().encode(JSON.stringify([new URL(url, global.location.href).href, headers, version]));
+        const digest = await crypto.subtle.digest('SHA-256', bytes);
+        const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+        return new URL('/__jellyemu_rom_cache__/' + hash, global.location.origin).href;
+    }
+
+    function markRomUsed(key) {
+        try { localStorage.setItem('jellyemu.rom.used.' + key.split('/').pop(), String(Date.now())); } catch (_) { }
+    }
+
+    async function trimRomCache(cache, incomingSize) {
+        const entries = await Promise.all((await cache.keys()).map(async request => {
+            const response = await cache.match(request);
+            let used = 0;
+            try { used = Number(localStorage.getItem('jellyemu.rom.used.' + request.url.split('/').pop())) || 0; } catch (_) { }
+            return { request, size: Number(response?.headers.get('X-JellyEmu-Size')) || 0, used };
+        }));
+        let total = entries.reduce((sum, entry) => sum + entry.size, 0);
+        entries.sort((a, b) => a.used - b.used);
+        while (entries.length && total + incomingSize > romCacheLimit) {
+            const entry = entries.shift();
+            await cache.delete(entry.request);
+            total -= entry.size;
+            try { localStorage.removeItem('jellyemu.rom.used.' + entry.request.url.split('/').pop()); } catch (_) { }
+        }
+    }
+
     JE.downloadGame = async function (url, headers, responseType) {
         const status = document.getElementById('je-loader-status');
         const transfer = document.getElementById('je-loader-transfer');
         const bar = transfer?.querySelector('progress');
         const details = document.getElementById('je-loader-transfer-details');
+        let cache, cacheKey, metadata;
+        try {
+            if (global.caches && global.crypto?.subtle) {
+                metadata = await romVersion(url, headers);
+                if (metadata && metadata.size <= romCacheLimit) {
+                    cacheKey = await romCacheKey(url, headers, metadata.version);
+                    cache = await caches.open(romCacheName);
+                    const cached = await cache.match(cacheKey);
+                    if (cached) {
+                        if (status) status.textContent = 'Loading game from this device…';
+                        const data = responseType === 'blob' ? await cached.blob() : await cached.arrayBuffer();
+                        if ((responseType === 'blob' ? data.size : data.byteLength) === metadata.size) {
+                            markRomUsed(cacheKey);
+                            return data;
+                        }
+                        await cache.delete(cacheKey);
+                    }
+                }
+            }
+        } catch (error) {
+            console.warn('[JellyEmu] Game cache unavailable:', error);
+            cache = null;
+        }
         if (status) status.textContent = 'Downloading game…';
         if (transfer) transfer.hidden = false;
         bar?.removeAttribute('value');
@@ -37,7 +103,7 @@
         }, 1000);
 
         try {
-            return await new Promise((resolve, reject) => {
+            const game = await new Promise((resolve, reject) => {
                 const request = new XMLHttpRequest();
                 request.open('GET', url);
                 request.responseType = responseType;
@@ -94,6 +160,23 @@
                 request.onabort = () => reject(new Error('Game download cancelled.'));
                 request.send();
             });
+            if (cache && cacheKey && metadata) {
+                try {
+                    const latest = await romVersion(url, headers);
+                    if (latest?.version === metadata.version && latest.size === metadata.size) {
+                        const blob = game instanceof Blob ? game : new Blob([game]);
+                        if (blob.size === metadata.size) {
+                            if (status) status.textContent = 'Saving game on this device…';
+                            await trimRomCache(cache, blob.size);
+                            await cache.put(cacheKey, new Response(blob, { headers: { 'Content-Type': 'application/octet-stream', 'X-JellyEmu-Size': String(blob.size) } }));
+                            markRomUsed(cacheKey);
+                        }
+                    }
+                } catch (error) {
+                    console.warn('[JellyEmu] Could not save game cache:', error);
+                }
+            }
+            return game;
         } finally {
             clearInterval(idleTimer);
             if (transfer) transfer.hidden = true;
