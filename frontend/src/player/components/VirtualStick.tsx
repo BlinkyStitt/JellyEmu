@@ -4,21 +4,25 @@ import { PlayerBridge } from '../services/playerBridge';
 const neutral = { x: 0, y: 0 };
 const noOtherButtons = new Set<number>();
 
-export function VirtualStick({ side, clickId }: { side: 'left' | 'right'; clickId?: number }) {
+export function VirtualStick({ side, clickId, label: customLabel, onMove }: { side: 'left' | 'right'; clickId?: number; label?: string; onMove?: (x: number, y: number) => void }) {
   const pointer = useRef<number | null>(null);
   const centerTap = useRef(false);
   const releaseClick = useRef<number | null>(null);
   const [position, setPosition] = useState(neutral);
   const clickLabel = side === 'left' ? 'L3' : 'R3';
-  const label = side === 'left' ? 'Left analog stick' : 'Right analog stick';
+  const label = customLabel ?? (side === 'left' ? 'Left analog stick' : 'Right analog stick');
+  const send = useCallback((x: number, y: number) => {
+    if (onMove) onMove(x, y);
+    else PlayerBridge.sendVirtualStick(side, x, y);
+  }, [onMove, side]);
 
   const reset = useCallback(() => {
     if (pointer.current === null) return;
     pointer.current = null;
     centerTap.current = false;
-    PlayerBridge.sendVirtualStick(side, 0, 0);
+    send(0, 0);
     setPosition(neutral);
-  }, [side]);
+  }, [send]);
 
   useEffect(() => {
     const release = () => {
@@ -51,7 +55,7 @@ export function VirtualStick({ side, clickId }: { side: 'left' | 'right'; clickI
     const y = dy / (bounds.height / 3);
     const distance = Math.hypot(x, y);
     const scale = centerTap.current || distance < 0.12 ? 0 : 1 / Math.max(1, distance);
-    PlayerBridge.sendVirtualStick(side, x * scale, y * scale);
+    send(x * scale, y * scale);
     const travel = bounds.width / 4 - 2;
     setPosition({ x: x * scale * travel, y: y * scale * travel });
   };
@@ -97,7 +101,7 @@ export function VirtualStick({ side, clickId }: { side: 'left' | 'right'; clickI
           bg-zinc-700 text-[10px] font-semibold text-white/90"
         style={{ transform: `translate(${position.x}px, ${position.y}px)` }}
       >
-        {clickId === undefined ? (side === 'left' ? 'L' : 'R') : clickLabel}
+        {customLabel ? '↕' : clickId === undefined ? (side === 'left' ? 'L' : 'R') : clickLabel}
       </span>
     </div>
   );

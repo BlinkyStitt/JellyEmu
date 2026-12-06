@@ -8,8 +8,10 @@ import { StatisticsTab } from './tabs/statistics/StatisticsTab';
 import { MarketplaceTab } from './tabs/marketplace/MarketplaceTab';
 import { ApiDocTab } from './tabs/api/ApiDocTab';
 import { AboutTab } from './tabs/about/AboutTab';
+import { useTranslation } from '../shared/i18n';
 
 export const ConfigApp: React.FC = () => {
+  const { t } = useTranslation();
   const [selectedTab, setSelectedTab] = useState<string>('statistics');
   const { config, loading, saving, saveSuccess, updateField, updateConfig } = usePluginConfig();
 
@@ -27,7 +29,7 @@ export const ConfigApp: React.FC = () => {
     <HeroUIProvider>
       <div className="dark text-foreground bg-transparent min-h-screen w-full px-4 sm:px-6 lg:px-8 py-6 space-y-6">
         {/* Header */}
-        <ConfigHeader version="0.9.5" />
+        <ConfigHeader version="0.9.7.4" />
 
         {/* HeroUI Modern Solid Full-Width Segmented Navigation */}
         <div className="w-full">
@@ -53,7 +55,7 @@ export const ConfigApp: React.FC = () => {
               title={
                 <div className="flex items-center gap-2">
                   <BarChart3 className="w-4 h-4 text-cyan-400 group-data-[selected=true]:text-white transition-colors" />
-                  <span>Statistics</span>
+                  <span>{t('config.tabs.statistics')}</span>
                 </div>
               }
             >
@@ -65,7 +67,7 @@ export const ConfigApp: React.FC = () => {
               title={
                 <div className="flex items-center gap-2">
                   <SettingsIcon className="w-4 h-4 text-blue-400 group-data-[selected=true]:text-white transition-colors" />
-                  <span>Settings</span>
+                  <span>{t('config.tabs.settings')}</span>
                 </div>
               }
             >
@@ -83,7 +85,7 @@ export const ConfigApp: React.FC = () => {
               title={
                 <div className="flex items-center gap-2">
                   <ShoppingBag className="w-4 h-4 text-emerald-400 group-data-[selected=true]:text-white transition-colors" />
-                  <span>Marketplace</span>
+                  <span>{t('config.tabs.marketplace')}</span>
                 </div>
               }
             >
@@ -95,7 +97,7 @@ export const ConfigApp: React.FC = () => {
               title={
                 <div className="flex items-center gap-2">
                   <Code className="w-4 h-4 text-amber-400 group-data-[selected=true]:text-white transition-colors" />
-                  <span>API Docs</span>
+                  <span>{t('config.tabs.api')}</span>
                 </div>
               }
             >
@@ -107,7 +109,7 @@ export const ConfigApp: React.FC = () => {
               title={
                 <div className="flex items-center gap-2">
                   <Info className="w-4 h-4 text-sky-400 group-data-[selected=true]:text-white transition-colors" />
-                  <span>About</span>
+                  <span>{t('config.tabs.about')}</span>
                 </div>
               }
             >

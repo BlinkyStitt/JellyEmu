@@ -139,8 +139,8 @@ namespace JellyEmu.Controllers
         protected readonly IHttpClientFactory HttpClientFactory;
 
         private JellyEmuPreferenceService? _preferenceService;
-        protected JellyEmuPreferenceService PreferenceService => _preferenceService ??= 
-            HttpContext?.RequestServices?.GetService(typeof(JellyEmuPreferenceService)) as JellyEmuPreferenceService 
+        protected JellyEmuPreferenceService PreferenceService => _preferenceService ??=
+            HttpContext?.RequestServices?.GetService(typeof(JellyEmuPreferenceService)) as JellyEmuPreferenceService
             ?? new JellyEmuPreferenceService(AppPaths, null!);
 
         private IJellyEmuCacheService? _cacheService;
@@ -344,7 +344,7 @@ namespace JellyEmu.Controllers
                 },
                 { "Virtual Boy", new List<CoreOption>
                     {
-                        new("beetle_vb", "Beetle VB", true)
+                        new("mednafen_vb", "Beetle VB", true)
                     }
                 },
                 { "PICO-8", new List<CoreOption>
@@ -355,6 +355,11 @@ namespace JellyEmu.Controllers
                 { "PlayStation 2", new List<CoreOption>
                     {
                         new("play", "Play! (WASM)", true)
+                    }
+                },
+                { "Flash", new List<CoreOption>
+                    {
+                        new("ruffle", "Ruffle", false)
                     }
                 }
             };
@@ -406,6 +411,8 @@ namespace JellyEmu.Controllers
                 { "MAME 2003",        "mame2003_plus" },
                 { "DOS",              "dosbox_pure"   },
                 { "PICO-8",           "pico8"         },
+                { "Flash",            "ruffle"        },
+                { "Adobe Flash",      "ruffle"        },
             };
 
         /// <summary>
@@ -451,6 +458,8 @@ namespace JellyEmu.Controllers
                 { "p8", "pico8" },
                 // PS2
                 { "elf", "play" },
+                // Flash
+                { "swf", "ruffle" }, { "spl", "ruffle" },
             };
 
         /// <summary>
@@ -496,6 +505,43 @@ namespace JellyEmu.Controllers
         public static bool IsValidId(string? id)
         {
             return !string.IsNullOrWhiteSpace(id) && SafeIdRegex.IsMatch(id);
+        }
+
+        /// <summary>
+        /// True when the item is an accessible JellyEmu ROM (either "JellyEmu"-tagged or a valid ROM file/directory)
+        /// that the user may see under their library access and parental settings.
+        /// </summary>
+        [NonAction]
+        public static bool IsAccessibleRom(MediaBrowser.Controller.Entities.BaseItem? item, Jellyfin.Database.Implementations.Entities.User? user)
+        {
+            if (item == null || user == null)
+                return false;
+
+            if (item is MediaBrowser.Controller.Entities.CollectionFolder
+                || item is MediaBrowser.Controller.Entities.UserView
+                || item is MediaBrowser.Controller.Entities.Video
+                || item is MediaBrowser.Controller.Entities.Audio.Audio)
+            {
+                return false;
+            }
+
+            if (!item.IsVisible(user))
+                return false;
+
+            if (item.Tags != null && item.Tags.Contains("JellyEmu", StringComparer.OrdinalIgnoreCase))
+                return true;
+
+            return !string.IsNullOrEmpty(item.Path)
+                && (RomExtensions.IsRomPath(item.Path)
+                    || RomExtensions.IsPico8Path(item.Path));
+        }
+
+        /// <summary>Returns the authenticated Jellyfin user id, or Guid.Empty.</summary>
+        [NonAction]
+        public static Guid GetAuthenticatedUserId(ClaimsPrincipal principal)
+        {
+            var raw = principal.FindFirstValue("Jellyfin-UserId") ?? principal.FindFirstValue(ClaimTypes.NameIdentifier);
+            return Guid.TryParse(raw, out var id) ? id : Guid.Empty;
         }
 
         [NonAction]
@@ -1002,7 +1048,7 @@ namespace JellyEmu.Controllers
             if (cfg == null) return client;
 
             var username = cfg.RommUsername;
-            var password = cfg.RommPassword;
+            var password = Plugin.UnprotectConfigSecret(cfg.RommPassword, nameof(PluginConfiguration.RommPassword));
             if (!string.IsNullOrEmpty(username) && !string.IsNullOrEmpty(password))
             {
                 var creds = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes($"{username}:{password}"));

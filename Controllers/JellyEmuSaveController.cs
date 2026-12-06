@@ -48,17 +48,54 @@ namespace JellyEmu.Controllers
             if (!VerifyUser(userId)) return Forbid();
 
             var targetSlot = slot ?? slotRoute;
+            var saveInfo = FindSaveInfo(userId, itemId, targetSlot);
+            if (saveInfo.HasValue)
+            {
+                Response.Headers["last-modified"] = saveInfo.Value.LastWriteUtc.ToString("R");
+                Response.Headers["accept-ranges"] = "bytes";
+                Response.ContentLength = saveInfo.Value.Length;
+                return Ok();
+            }
+
+            return NotFound();
+        }
+
+        /// <summary>
+        /// Checks whether a save state exists without returning 404 for empty slots.
+        /// Path: GET /jellyemu/save/exists/{itemId}/{userId}
+        /// Path: GET /jellyemu/save/exists/{itemId}/{userId}/{slot}
+        /// </summary>
+        [HttpGet("/jellyemu/save/exists/{itemId}/{userId}")]
+        [HttpGet("/jellyemu/save/exists/{itemId}/{userId}/{slotRoute:int}")]
+        [Produces(MediaTypeNames.Application.Json)]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status400BadRequest)]
+        public IActionResult GetSaveExists(string itemId, string userId, [FromQuery] int? slot, [FromRoute] int? slotRoute = null)
+        {
+            if (!IsValidId(itemId) || !IsValidId(userId))
+                return BadRequest("Invalid item or user ID.");
+            if (!VerifyUser(userId)) return Forbid();
+
+            var targetSlot = slot ?? slotRoute;
+            var lastModified = FindSaveLastModified(userId, itemId, targetSlot);
+            return Ok(new
+            {
+                exists = lastModified.HasValue,
+                lastModified = lastModified?.ToString("O")
+            });
+        }
+
+        private DateTime? FindSaveLastModified(string userId, string itemId, int? targetSlot)
+            => FindSaveInfo(userId, itemId, targetSlot)?.LastWriteUtc;
+
+        private (DateTime LastWriteUtc, long Length)? FindSaveInfo(string userId, string itemId, int? targetSlot)
+        {
             if (targetSlot.HasValue)
             {
                 var path = GetSavePath(userId, itemId, Math.Max(1, targetSlot.Value));
-                if (System.IO.File.Exists(path))
-                {
-                    var lastModified = System.IO.File.GetLastWriteTimeUtc(path);
-                    Response.Headers["last-modified"] = lastModified.ToString("R");
-                    return Ok();
-                }
-
-                return NotFound();
+                if (!System.IO.File.Exists(path)) return null;
+                var fi = new FileInfo(path);
+                return (fi.LastWriteTimeUtc, fi.Length);
             }
 
             var userDir = GetSafeUserSavesDir(userId);
@@ -73,14 +110,13 @@ namespace JellyEmu.Controllers
                     var stateFile = GetSafeSaveFilePath(userId, itemId, slotNumber, "state");
                     if (System.IO.File.Exists(stateFile))
                     {
-                        var lastModified = System.IO.File.GetLastWriteTimeUtc(stateFile);
-                        Response.Headers["last-modified"] = lastModified.ToString("R");
-                        return Ok();
+                        var fi = new FileInfo(stateFile);
+                        return (fi.LastWriteTimeUtc, fi.Length);
                     }
                 }
             }
 
-            return NotFound();
+            return null;
         }
 
         /// <summary>
@@ -105,7 +141,7 @@ namespace JellyEmu.Controllers
             {
                 Logger.LogInformation("[JellyEmu] Pipeline STAGE 3 (Server Send): Serving save from cache for item {ItemId} user {UserId} slot {Slot} ({Bytes} bytes)",
                     SanitizeForLog(itemId), SanitizeForLog(userId), slotNum, cachedBytes.Length);
-                return File(cachedBytes, "application/octet-stream", $"{itemId}.state");
+                return File(cachedBytes, "application/octet-stream", $"{itemId}.state", enableRangeProcessing: true);
             }
 
             var path = GetSavePath(userId, itemId, slotNum);
@@ -124,11 +160,11 @@ namespace JellyEmu.Controllers
             {
                 var bytes = System.IO.File.ReadAllBytes(path);
                 CacheService.Set(cacheKey, bytes, slidingExpiration: TimeSpan.FromMinutes(60));
-                return File(bytes, "application/octet-stream", $"{itemId}.state");
+                return File(bytes, "application/octet-stream", $"{itemId}.state", enableRangeProcessing: true);
             }
 
             var stream = System.IO.File.OpenRead(path);
-            return File(stream, "application/octet-stream", $"{itemId}.state");
+            return File(stream, "application/octet-stream", $"{itemId}.state", enableRangeProcessing: true);
         }
 
         /// <summary>
@@ -174,8 +210,17 @@ namespace JellyEmu.Controllers
                     SanitizeForLog(itemId), SanitizeForLog(userId), slotNum, writtenFile.Length);
                 System.IO.File.Move(tempPath, path, overwrite: true);
 
-                // Evict cache entries
-                CacheService.Evict(JellyEmuCacheKeys.Save(itemId, userId, slotNum));
+                // Warm cache for fast subsequent loads when under binary cache limit, otherwise evict
+                var saveCacheKey = JellyEmuCacheKeys.Save(itemId, userId, slotNum);
+                if (CacheService.ShouldCacheBinary(writtenFile.Length))
+                {
+                    var cachedBytes = await System.IO.File.ReadAllBytesAsync(path, HttpContext.RequestAborted).ConfigureAwait(false);
+                    CacheService.Set(saveCacheKey, cachedBytes, slidingExpiration: TimeSpan.FromMinutes(60));
+                }
+                else
+                {
+                    CacheService.Evict(saveCacheKey);
+                }
                 CacheService.Evict(JellyEmuCacheKeys.SaveSlots(itemId, userId));
                 CacheService.Evict(JellyEmuCacheKeys.UserSaves(userId));
             }
@@ -188,6 +233,131 @@ namespace JellyEmu.Controllers
                 throw;
             }
             return Ok();
+        }
+
+        private sealed record SaveUploadSession(string ItemId, string UserId, int SlotNum, string TargetPath, string PartPath, DateTime CreatedAt);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SaveUploadSession> _saveSessions = new();
+
+        [HttpPost("/jellyemu/save/{itemId}/{userId}/start")]
+        [Authorize]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(StatusCodes.Status403Forbidden)]
+        public IActionResult StartChunkedSave(string itemId, string userId, [FromQuery] int? slot)
+        {
+            if (!IsValidId(itemId) || !IsValidId(userId))
+                return BadRequest("Invalid item or user ID.");
+            if (!VerifyUser(userId)) return Forbid();
+
+            var slotNum = Math.Max(1, slot ?? 1);
+            var targetPath = GetSavePath(userId, itemId, slotNum);
+            var uploadId = Guid.NewGuid().ToString("N");
+            var partPath = $"{targetPath}.{uploadId}.part";
+
+            try
+            {
+                System.IO.File.WriteAllBytes(partPath, Array.Empty<byte>());
+                var cutoff = DateTime.UtcNow.AddHours(-2);
+                foreach (var kv in _saveSessions)
+                {
+                    if (kv.Value.CreatedAt < cutoff && _saveSessions.TryRemove(kv.Key, out var stale))
+                    {
+                        try { if (System.IO.File.Exists(stale.PartPath)) System.IO.File.Delete(stale.PartPath); } catch { }
+                    }
+                }
+
+                _saveSessions[uploadId] = new SaveUploadSession(itemId, userId, slotNum, targetPath, partPath, DateTime.UtcNow);
+                return Ok(new { uploadId });
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Logger.LogWarning(ex, "Failed to start chunked save upload for item {ItemId}", SanitizeForLog(itemId));
+                return BadRequest("Could not start save upload.");
+            }
+        }
+
+        [HttpPost("/jellyemu/save/{itemId}/{userId}/chunk/{uploadId}")]
+        [Authorize]
+        [RequestSizeLimit(32 * 1024 * 1024)]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        public async Task<IActionResult> AppendSaveChunk(string itemId, string userId, string uploadId)
+        {
+            if (!VerifyUser(userId)) return Forbid();
+            if (!_saveSessions.TryGetValue(uploadId, out var session) ||
+                !string.Equals(session.ItemId, itemId, StringComparison.Ordinal) ||
+                !string.Equals(session.UserId, userId, StringComparison.Ordinal))
+            {
+                return NotFound("Save upload session not found.");
+            }
+
+            await using var fs = new FileStream(session.PartPath, FileMode.Append, FileAccess.Write, FileShare.None, 65536, useAsync: true);
+            await Request.Body.CopyToAsync(fs, HttpContext.RequestAborted).ConfigureAwait(false);
+            return Ok(new { received = true });
+        }
+
+        [HttpPost("/jellyemu/save/{itemId}/{userId}/finish/{uploadId}")]
+        [Authorize]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        public async Task<IActionResult> FinishChunkedSave(string itemId, string userId, string uploadId)
+        {
+            if (!VerifyUser(userId)) return Forbid();
+            if (!_saveSessions.TryRemove(uploadId, out var session) ||
+                !string.Equals(session.ItemId, itemId, StringComparison.Ordinal) ||
+                !string.Equals(session.UserId, userId, StringComparison.Ordinal))
+            {
+                return NotFound("Save upload session not found.");
+            }
+
+            try
+            {
+                var writtenFile = new FileInfo(session.PartPath);
+                if (!writtenFile.Exists || writtenFile.Length < 50)
+                {
+                    if (writtenFile.Exists) System.IO.File.Delete(session.PartPath);
+                    return BadRequest("Save state was empty or corrupt.");
+                }
+
+                System.IO.File.Move(session.PartPath, session.TargetPath, overwrite: true);
+                Logger.LogInformation("[JellyEmu] Pipeline STAGE 2 (Server Receive): Saved chunked state for item {ItemId} user {UserId} slot {Slot} ({Bytes} bytes)",
+                    SanitizeForLog(itemId), SanitizeForLog(userId), session.SlotNum, writtenFile.Length);
+
+                var saveCacheKey = JellyEmuCacheKeys.Save(itemId, userId, session.SlotNum);
+                if (CacheService.ShouldCacheBinary(writtenFile.Length))
+                {
+                    var cachedBytes = await System.IO.File.ReadAllBytesAsync(session.TargetPath, HttpContext.RequestAborted).ConfigureAwait(false);
+                    CacheService.Set(saveCacheKey, cachedBytes, slidingExpiration: TimeSpan.FromMinutes(60));
+                }
+                else
+                {
+                    CacheService.Evict(saveCacheKey);
+                }
+                CacheService.Evict(JellyEmuCacheKeys.SaveSlots(itemId, userId));
+                CacheService.Evict(JellyEmuCacheKeys.UserSaves(userId));
+                return Ok();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Logger.LogWarning(ex, "Failed to finalize chunked save for item {ItemId}", SanitizeForLog(itemId));
+                try { if (System.IO.File.Exists(session.PartPath)) System.IO.File.Delete(session.PartPath); } catch { }
+                return BadRequest("Could not finalize save.");
+            }
+        }
+
+        [HttpPost("/jellyemu/save/{itemId}/{userId}/abort/{uploadId}")]
+        [Authorize]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        public IActionResult AbortChunkedSave(string itemId, string userId, string uploadId)
+        {
+            if (_saveSessions.TryRemove(uploadId, out var session) &&
+                string.Equals(session.ItemId, itemId, StringComparison.Ordinal) &&
+                string.Equals(session.UserId, userId, StringComparison.Ordinal))
+            {
+                try { if (System.IO.File.Exists(session.PartPath)) System.IO.File.Delete(session.PartPath); } catch { }
+            }
+            return Ok(new { aborted = true });
         }
 
         /// <summary>
@@ -572,11 +742,205 @@ namespace JellyEmu.Controllers
 
                 return Ok(new { saved = true });
             }
-            catch (Exception ex) when (ex is IOException or JsonException or FormatException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or FormatException)
             {
                 Logger.LogWarning(ex, "Failed to save library screenshot for item {ItemId}", SanitizeForLog(itemId));
                 return BadRequest("Could not save image data.");
             }
+        }
+
+        /// <summary>
+        /// Saves a recorded gameplay clip (.webm / .mp4) directly into the configured ClipsFolder under a
+        /// per-game subfolder so Jellyfin video libraries can index them.
+        /// Path: POST /jellyemu/clip/{itemId}
+        /// </summary>
+        [HttpPost("/jellyemu/clip/{itemId}")]
+        [Authorize]
+        [RequestSizeLimit(256 * 1024 * 1024)]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        public async Task<IActionResult> PostLibraryClip(string itemId, IFormFile? file)
+        {
+            if (!IsValidId(itemId))
+                return BadRequest("Invalid item ID.");
+
+            var folder = Plugin.Instance?.Configuration?.ClipsFolder;
+            if (string.IsNullOrWhiteSpace(folder))
+                return NotFound("No clips folder is configured.");
+
+            var item = LibraryManager.GetItemById(itemId);
+            if (item == null)
+                return NotFound();
+
+            if (file == null || file.Length == 0)
+                return BadRequest("Clip file is empty.");
+
+            const long MaxClipBytes = 256L * 1024 * 1024;
+            if (file.Length > MaxClipBytes)
+                return BadRequest("Clip file exceeds maximum size.");
+
+            var ext = Path.GetExtension(file.FileName ?? string.Empty).ToLowerInvariant();
+            if (ext != ".webm" && ext != ".mp4")
+            {
+                var ct = (file.ContentType ?? string.Empty).ToLowerInvariant();
+                ext = ct.Contains("mp4") ? ".mp4" : ".webm";
+            }
+
+            try
+            {
+                var safeName = GetSafeScreenshotName(item.Name, itemId);
+                var root = Path.GetFullPath(folder);
+                var gameDir = Path.GetFullPath(Path.Join(root, safeName));
+                if (!gameDir.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+                    return BadRequest("Invalid game name for clips folder.");
+
+                Directory.CreateDirectory(gameDir);
+                var stamp = DateTime.Now.ToString("yyyy-MM-dd HH-mm-ss", System.Globalization.CultureInfo.InvariantCulture);
+                var fullPath = Path.Join(gameDir, stamp + ext);
+                for (var seq = 2; System.IO.File.Exists(fullPath); seq++)
+                    fullPath = Path.Join(gameDir, $"{stamp} {seq:D3}{ext}");
+
+                await using (var fs = System.IO.File.Create(fullPath))
+                {
+                    await file.CopyToAsync(fs).ConfigureAwait(false);
+                }
+
+                return Ok(new { saved = true });
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Logger.LogWarning(ex, "Failed to save gameplay clip for item {ItemId}", SanitizeForLog(itemId));
+                return BadRequest("Could not save clip data.");
+            }
+        }
+
+        private sealed record ClipUploadSession(string ItemId, string GameDir, string PartPath, string Ext, DateTime CreatedAt);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, ClipUploadSession> _clipSessions = new();
+
+        [HttpPost("/jellyemu/clip/{itemId}/start")]
+        [Authorize]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        public IActionResult StartLibraryClipUpload(string itemId, [FromQuery] string? ext = "webm")
+        {
+            if (!IsValidId(itemId))
+                return BadRequest("Invalid item ID.");
+
+            var folder = Plugin.Instance?.Configuration?.ClipsFolder;
+            if (string.IsNullOrWhiteSpace(folder))
+                return NotFound("No clips folder is configured.");
+
+            var item = LibraryManager.GetItemById(itemId);
+            if (item == null)
+                return NotFound();
+
+            var cleanExt = string.Equals(ext, "mp4", StringComparison.OrdinalIgnoreCase) ? ".mp4" : ".webm";
+            try
+            {
+                var safeName = GetSafeScreenshotName(item.Name, itemId);
+                var root = Path.GetFullPath(folder);
+                var gameDir = Path.GetFullPath(Path.Join(root, safeName));
+                if (!gameDir.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+                    return BadRequest("Invalid game name for clips folder.");
+
+                Directory.CreateDirectory(gameDir);
+                var uploadId = Guid.NewGuid().ToString("N");
+                var partPath = Path.Join(gameDir, $".{uploadId}.part");
+                System.IO.File.WriteAllBytes(partPath, Array.Empty<byte>());
+
+                // Prune any orphaned sessions older than 2 hours
+                var cutoff = DateTime.UtcNow.AddHours(-2);
+                foreach (var kv in _clipSessions)
+                {
+                    if (kv.Value.CreatedAt < cutoff && _clipSessions.TryRemove(kv.Key, out var stale))
+                    {
+                        try { if (System.IO.File.Exists(stale.PartPath)) System.IO.File.Delete(stale.PartPath); } catch { }
+                    }
+                }
+
+                _clipSessions[uploadId] = new ClipUploadSession(itemId, gameDir, partPath, cleanExt, DateTime.UtcNow);
+                return Ok(new { uploadId });
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Logger.LogWarning(ex, "Failed to start gameplay clip upload for item {ItemId}", SanitizeForLog(itemId));
+                return BadRequest("Could not start clip upload.");
+            }
+        }
+
+        [HttpPost("/jellyemu/clip/{itemId}/chunk/{uploadId}")]
+        [Authorize]
+        [RequestSizeLimit(64 * 1024 * 1024)]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        public async Task<IActionResult> AppendLibraryClipChunk(string itemId, string uploadId)
+        {
+            if (!_clipSessions.TryGetValue(uploadId, out var session) || !string.Equals(session.ItemId, itemId, StringComparison.Ordinal))
+                return NotFound("Clip upload session not found.");
+
+            const long MaxClipBytes = 512L * 1024 * 1024;
+            try
+            {
+                if (System.IO.File.Exists(session.PartPath) && new FileInfo(session.PartPath).Length > MaxClipBytes)
+                    return BadRequest("Clip exceeds maximum size.");
+
+                await using var fs = new FileStream(session.PartPath, FileMode.Append, FileAccess.Write, FileShare.None, 65536, useAsync: true);
+                await Request.Body.CopyToAsync(fs).ConfigureAwait(false);
+                return Ok(new { received = true });
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Logger.LogWarning(ex, "Failed to append clip chunk for item {ItemId}", SanitizeForLog(itemId));
+                return BadRequest("Could not write clip chunk.");
+            }
+        }
+
+        [HttpPost("/jellyemu/clip/{itemId}/finish/{uploadId}")]
+        [Authorize]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        public IActionResult FinishLibraryClipUpload(string itemId, string uploadId)
+        {
+            if (!_clipSessions.TryRemove(uploadId, out var session) || !string.Equals(session.ItemId, itemId, StringComparison.Ordinal))
+                return NotFound("Clip upload session not found.");
+
+            try
+            {
+                if (!System.IO.File.Exists(session.PartPath) || new FileInfo(session.PartPath).Length == 0)
+                {
+                    try { if (System.IO.File.Exists(session.PartPath)) System.IO.File.Delete(session.PartPath); } catch { }
+                    return BadRequest("Recorded clip is empty.");
+                }
+
+                var stamp = DateTime.Now.ToString("yyyy-MM-dd HH-mm-ss", System.Globalization.CultureInfo.InvariantCulture);
+                var fullPath = Path.Join(session.GameDir, stamp + session.Ext);
+                for (var seq = 2; System.IO.File.Exists(fullPath); seq++)
+                    fullPath = Path.Join(session.GameDir, $"{stamp} {seq:D3}{session.Ext}");
+
+                System.IO.File.Move(session.PartPath, fullPath);
+                return Ok(new { saved = true });
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Logger.LogWarning(ex, "Failed to finalize gameplay clip for item {ItemId}", SanitizeForLog(itemId));
+                return BadRequest("Could not finalize clip.");
+            }
+        }
+
+        [HttpPost("/jellyemu/clip/{itemId}/abort/{uploadId}")]
+        [Authorize]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        public IActionResult AbortLibraryClipUpload(string itemId, string uploadId)
+        {
+            if (_clipSessions.TryRemove(uploadId, out var session) && string.Equals(session.ItemId, itemId, StringComparison.Ordinal))
+            {
+                try { if (System.IO.File.Exists(session.PartPath)) System.IO.File.Delete(session.PartPath); } catch { }
+            }
+            return Ok(new { aborted = true });
         }
 
         /// <summary>
@@ -775,6 +1139,154 @@ namespace JellyEmu.Controllers
                     SanitizeForLog(itemId), SanitizeForLog(userId), slotNum);
                 return StatusCode(StatusCodes.Status500InternalServerError);
             }
+        }
+
+        private JellyEmuSaveShareService GetShareService()
+        {
+            return HttpContext?.RequestServices?.GetService(typeof(JellyEmuSaveShareService)) as JellyEmuSaveShareService
+                ?? new JellyEmuSaveShareService(AppPaths);
+        }
+
+        [HttpGet("/jellyemu/save/share/{itemId}/{userId}/{slot:int}")]
+        [Authorize]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status403Forbidden)]
+        public IActionResult GetSaveShareStatus(string itemId, string userId, int slot)
+        {
+            if (!IsValidId(itemId) || !IsValidId(userId))
+                return BadRequest("Invalid item or user ID.");
+            if (!VerifyUser(userId))
+                return Forbid();
+
+            var slotNum = Math.Max(1, slot);
+            Response.Headers["Cache-Control"] = "no-store, no-cache, must-revalidate";
+            var rec = GetShareService().GetShareForSlot(userId, itemId, slotNum);
+            if (rec == null)
+            {
+                return Ok(new { active = false });
+            }
+
+            return Ok(new
+            {
+                active = true,
+                token = rec.Id,
+                shareUrl = ToAppUrl($"jellyemu/save/shared/{rec.Id}"),
+                createdAt = rec.CreatedAt.ToString("O")
+            });
+        }
+
+        [HttpPost("/jellyemu/save/share/{itemId}/{userId}/{slot:int}")]
+        [Authorize]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        public IActionResult CreateSaveShare(string itemId, string userId, int slot)
+        {
+            if (!IsValidId(itemId) || !IsValidId(userId))
+                return BadRequest("Invalid item or user ID.");
+            if (!VerifyUser(userId))
+                return Forbid();
+
+            var slotNum = Math.Max(1, slot);
+            var savePath = GetSavePath(userId, itemId, slotNum);
+            if (!System.IO.File.Exists(savePath))
+                return NotFound("Save state file not found for this slot.");
+
+            var item = LibraryManager.GetItemById(itemId);
+            var gameName = item?.Name ?? itemId;
+            var platform = item != null ? ResolvePlatformTag(item) : string.Empty;
+
+            var rec = GetShareService().CreateOrGetShare(userId, itemId, slotNum, gameName, platform);
+            Logger.LogInformation("[JellyEmu] Created public save share for item {ItemId} user {UserId} slot {Slot}",
+                SanitizeForLog(itemId), SanitizeForLog(userId), slotNum);
+
+            return Ok(new
+            {
+                active = true,
+                token = rec.Id,
+                shareUrl = ToAppUrl($"jellyemu/save/shared/{rec.Id}"),
+                createdAt = rec.CreatedAt.ToString("O")
+            });
+        }
+
+        [HttpDelete("/jellyemu/save/share/{itemId}/{userId}/{slot:int}")]
+        [Authorize]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status403Forbidden)]
+        public IActionResult RevokeSaveShare(string itemId, string userId, int slot)
+        {
+            if (!IsValidId(itemId) || !IsValidId(userId))
+                return BadRequest("Invalid item or user ID.");
+            if (!VerifyUser(userId))
+                return Forbid();
+
+            var slotNum = Math.Max(1, slot);
+            GetShareService().RevokeShare(userId, itemId, slotNum);
+            Logger.LogInformation("[JellyEmu] Revoked public save share for item {ItemId} user {UserId} slot {Slot}",
+                SanitizeForLog(itemId), SanitizeForLog(userId), slotNum);
+
+            return Ok(new { active = false });
+        }
+
+        [HttpGet("/jellyemu/save/shared/{token}")]
+        [AllowAnonymous]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        public IActionResult DownloadSharedSave(string token)
+        {
+            Response.Headers["Cache-Control"] = "no-store, no-cache, must-revalidate";
+
+            if (string.IsNullOrWhiteSpace(token) || token.Length > 64)
+                return NotFound();
+
+            var rec = GetShareService().GetActiveShareByToken(token);
+            if (rec == null)
+                return NotFound();
+
+            var savePath = GetSavePath(rec.UserId, rec.ItemId, rec.Slot);
+            if (!System.IO.File.Exists(savePath))
+                return NotFound();
+
+            var safeGame = string.IsNullOrWhiteSpace(rec.GameName) ? rec.ItemId : rec.GameName;
+            foreach (var c in Path.GetInvalidFileNameChars())
+            {
+                safeGame = safeGame.Replace(c, '_');
+            }
+
+            var bytes = System.IO.File.ReadAllBytes(savePath);
+            Response.Headers["Content-Disposition"] = $"attachment; filename=\"{safeGame}_slot{rec.Slot}.state\"";
+            return File(bytes, "application/octet-stream");
+        }
+
+        [HttpGet("/jellyemu/save/shared/{token}/info")]
+        [AllowAnonymous]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        public IActionResult GetSharedSaveInfo(string token)
+        {
+            Response.Headers["Cache-Control"] = "no-store, no-cache, must-revalidate";
+
+            if (string.IsNullOrWhiteSpace(token) || token.Length > 64)
+                return NotFound();
+
+            var rec = GetShareService().GetActiveShareByToken(token);
+            if (rec == null)
+                return NotFound();
+
+            var savePath = GetSavePath(rec.UserId, rec.ItemId, rec.Slot);
+            if (!System.IO.File.Exists(savePath))
+                return NotFound();
+
+            var info = new FileInfo(savePath);
+            return Ok(new
+            {
+                token = rec.Id,
+                gameName = rec.GameName,
+                platform = rec.Platform,
+                slot = rec.Slot,
+                sizeBytes = info.Length,
+                createdAt = rec.CreatedAt.ToString("O")
+            });
         }
     }
 }

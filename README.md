@@ -1,7 +1,8 @@
 <div align="center">
   <img src="assets/jellyemu-github-banner.jpg" alt="JellyEmu Logo" />
+  <p>Built on-top of <a href="https://github.com/Jellyfin-PG/RetroKit">RetroKit</a>.</p>
   <p>A plugin for jellyfin (10.11.x - 12) to import, manage, play and share your games with users.</p>
-  <p><sub>Now with Romm integration, pico-8, VR/AR, <a href="https://github.com/Jellyfin-PG/JellyEmu-HomeAssistant-Plugin">HomeAssistant</a>, RetroArch, NetPlay, and <a href="https://github.com/Jellyfin-PG/JellyEmu-Playnite">Playnite</a> support.</sub></p>
+  <p><sub>Now with pico-8, Flash, VR/AR, <a href="https://github.com/Jellyfin-PG/JellyEmu-HomeAssistant-Plugin">HomeAssistant</a>, RetroArch, NetPlay, and <a href="https://github.com/Jellyfin-PG/JellyEmu-Playnite">Playnite</a> support.</sub></p>
 </div>
 
 <p align="center">
@@ -28,6 +29,14 @@
   <a href="https://groups.google.com/u/1/g/jellyemu">
     <img src="https://img.shields.io/badge/Google%20Groups-Join%20Community-4285F4?logo=google&logoColor=white" alt="Google Groups" />
   </a>
+
+  <a href="https://www.patreon.com/cw/JellyEmu">
+    <img src="https://img.shields.io/badge/Patreon-Support%20JellyEmu-FF424D?logo=patreon&logoColor=white" alt="Patreon" />
+  </a>
+
+  <a href="https://discord.gg/r3nTJdn7Vd">
+    <img src="https://img.shields.io/badge/Discord-Join%20Server-5865F2?logo=discord&logoColor=white" alt="Discord" />
+  </a>
 </p>
 
 ---
@@ -53,10 +62,6 @@
   
   <a href="assets/screen05.png">
     <img src="assets/screen05.png" width="45%" alt="Jellyemu pico8 emulator" />
-  </a>
-
-  <a href="assets/screen06.png">
-    <img src="assets/screen06.png" width="45%" alt="Jellyemu community tab" />
   </a>
 </p>
 <p align="center">
@@ -95,12 +100,12 @@ Setup JellyEmu and Library
 
 <td align="center" width="25%">
 
-<a href="https://github.com/Jellyfin-PG/JellyEmu/wiki/RetroArch">
-<b>RetroArch</b>
+<a href="https://github.com/Jellyfin-PG/JellyEmu/wiki/Supported-Platforms">
+<b>Supported Systems</b>
 </a>
 
 <br>
-Configure RetroArch emulation
+See a list of supported systems
 </td>
 
 <td align="center" width="25%">
