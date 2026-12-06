@@ -110,7 +110,7 @@
         return output ? output.buffer : new Blob(parts, { type: 'application/octet-stream' });
     }
 
-    async function writeCachedRom(db, key, game, metadata, details, itemId) {
+    async function prepareRomCache(db, incomingSize) {
         const entries = await romCacheAction(db, ['files'], 'readonly', transaction => transaction.objectStore('files').getAll());
         let total = entries.reduce((sum, entry) => sum + entry.size, 0);
         let limit = romCacheLimit;
@@ -120,13 +120,18 @@
                 limit = Math.min(limit, Math.max(0, estimate.quota - estimate.usage + total));
             }
         }
-        if (metadata.size > limit) return;
+        if (incomingSize > limit) return false;
         entries.sort((a, b) => (a.used || 0) - (b.used || 0));
         for (const entry of entries) {
-            if (entry.complete && total + metadata.size <= limit) continue;
+            if (entry.complete && total + incomingSize <= limit) continue;
             await deleteRom(db, entry);
             total -= entry.size;
         }
+        return true;
+    }
+
+    async function writeCachedRom(db, key, game, metadata, details, itemId) {
+        if (!await prepareRomCache(db, metadata.size)) return;
         let writer;
         let storage = 'chunks';
         if (game instanceof Blob && navigator.storage?.getDirectory) {
@@ -168,6 +173,74 @@
             if (writer) await writer.abort().catch(() => {});
             await deleteRom(db, entry).catch(() => {});
             throw error;
+        }
+    }
+
+    // Large PS2 blobs can exceed a browser's XHR buffer limit. Stream them
+    // into a file-backed cache so neither download nor reuse needs a 3 GB array.
+    async function streamLargeRom(db, key, metadata, url, headers, status, bar, details) {
+        if (!navigator.storage?.getDirectory) return null;
+        let root, writer, reader, idleTimer;
+        const filename = key.split('/').pop();
+        try {
+            root = await navigator.storage.getDirectory();
+            const handle = await root.getFileHandle(filename, { create: true });
+            if (typeof handle.createWritable !== 'function') { await root.removeEntry(filename); return null; }
+            writer = await handle.createWritable();
+            if (!await prepareRomCache(db, metadata.size)) {
+                await writer.abort(); writer = null;
+                await root.removeEntry(filename);
+                return null;
+            }
+            const itemId = new URL(url, global.location.href).pathname.match(/\/jellyemu\/rom\/([^/]+)/)?.[1] || '';
+            const entry = { key, itemId, size: metadata.size, chunks: 0, used: Date.now(), complete: false, storage: 'opfs' };
+            await romCacheAction(db, ['files'], 'readwrite', transaction => transaction.objectStore('files').put(entry));
+            let lastProgress = performance.now();
+            idleTimer = setInterval(() => {
+                if (details && performance.now() - lastProgress >= 8000) details.textContent = 'Waiting for data…';
+            }, 1000);
+            const response = await fetch(url, { headers, cache: 'no-store' });
+            if (!response.ok || !response.body) throw new Error('Game download failed (HTTP ' + response.status + ').');
+            reader = response.body.getReader();
+            let loaded = 0, sampleBytes = 0, sampleTime = performance.now(), rate = 0;
+            let buffer = new Uint8Array(romChunkSize), buffered = 0;
+            for (;;) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                lastProgress = performance.now();
+                let offset = 0;
+                while (offset < value.length) {
+                    const count = Math.min(buffer.length - buffered, value.length - offset);
+                    buffer.set(value.subarray(offset, offset + count), buffered);
+                    buffered += count; offset += count; loaded += count;
+                    if (buffered === buffer.length) { await writer.write(buffer); buffer = new Uint8Array(romChunkSize); buffered = 0; }
+                }
+                const now = performance.now(), seconds = (now - sampleTime) / 1000;
+                if (seconds >= 1) { rate = (loaded - sampleBytes) / seconds; sampleBytes = loaded; sampleTime = now; }
+                if (bar) { bar.max = metadata.size; bar.value = loaded; }
+                if (details) {
+                    const remaining = rate > 0 ? Math.ceil((metadata.size - loaded) / rate) : 0;
+                    const eta = remaining > 0 ? ' · About ' + (remaining >= 60 ? Math.floor(remaining / 60) + 'm ' + remaining % 60 + 's' : remaining + 's') + ' left' : '';
+                    details.textContent = Math.floor(100 * loaded / metadata.size) + '% · ' + formatGameSize(loaded) + ' of ' + formatGameSize(metadata.size) + (rate > 0 ? ' · ' + (rate * 8 / 1e6).toFixed(1) + ' Mbps' : '') + eta;
+                }
+            }
+            if (buffered) await writer.write(buffer.subarray(0, buffered));
+            await writer.close(); writer = null;
+            const latest = await romVersion(url, headers);
+            if (loaded !== metadata.size || latest?.version !== metadata.version || latest.size !== metadata.size) throw new Error('Game changed during download.');
+            entry.complete = true;
+            await romCacheAction(db, ['files'], 'readwrite', transaction => transaction.objectStore('files').put(entry));
+            if (status) status.textContent = 'Starting emulator…';
+            return await handle.getFile();
+        } catch (error) {
+            if (reader) await reader.cancel().catch(() => {});
+            if (writer) await writer.abort().catch(() => {});
+            if (root) await root.removeEntry(filename).catch(() => {});
+            await romCacheAction(db, ['files'], 'readwrite', transaction => transaction.objectStore('files').delete(key)).catch(() => {});
+            console.warn('[JellyEmu] File-backed streaming unavailable:', error);
+            return null;
+        } finally {
+            if (idleTimer) clearInterval(idleTimer);
         }
     }
 
@@ -214,6 +287,15 @@
         if (transfer) transfer.hidden = false;
         bar?.removeAttribute('value');
         if (details) details.textContent = 'Waiting for data…';
+
+        if (responseType === 'blob' && cache && cacheKey && metadata?.size > 1000 * 1000 * 1000) {
+            const file = await streamLargeRom(cache, cacheKey, metadata, url, headers, status, bar, details);
+            if (file) {
+                cache.close();
+                if (transfer) transfer.hidden = true;
+                return file;
+            }
+        }
 
         let lastProgress = performance.now();
         let sampleTime = lastProgress;
