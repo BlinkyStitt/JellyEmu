@@ -17,7 +17,7 @@
 
     function downloadDetails(loaded, total, bytesPerSecond) {
         const percent = Math.floor(100 * Math.min(loaded, total) / total);
-        const speed = bytesPerSecond > 0 ? (bytesPerSecond * 8 / 1e6).toFixed(1) + ' Mbps' : 'Measuring speed…';
+        const speed = bytesPerSecond === null ? 'Speed unavailable' : bytesPerSecond > 0 ? (bytesPerSecond * 8 / 1e6).toFixed(1) + ' Mbps' : 'Measuring speed…';
         const seconds = bytesPerSecond > 0 ? Math.ceil((total - loaded) / bytesPerSecond) : null;
         const time = seconds === null ? '' : seconds > 0
             ? 'About ' + (seconds >= 60 ? Math.floor(seconds / 60) + 'm ' + seconds % 60 + 's' : seconds + 's') + ' left'
@@ -61,7 +61,7 @@
             const seconds = (performance.now() - started) / 1000;
             if (size > 0 && current <= size) {
                 if (bar) { bar.max = size; bar.value = current; }
-                if (details) details.textContent = downloadDetails(current, size, !usedCache && seconds > 0 ? current / seconds : 0);
+                if (details) details.textContent = downloadDetails(current, size, usedCache ? null : seconds > 0 ? current / seconds : 0);
             } else {
                 bar?.removeAttribute('value');
                 if (details) details.textContent = formatGameSize(current) + ' downloaded';

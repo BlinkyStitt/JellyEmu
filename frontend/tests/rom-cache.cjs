@@ -215,3 +215,15 @@ test('aggregate progress stays indeterminate until every file size is known', ()
   assert.equal(bar.max, 6);
   assert.equal(bar.value, 3);
 });
+
+
+test('does not estimate network speed from cached bytes', () => {
+  const { state, details, progress } = fixture();
+  const report = progress([{ key: 'cached', size: 4 }, { key: 'network', size: 4 }]);
+  state.clock = 1000;
+  report('cached', 4, 4, true);
+  state.clock = 2000;
+  report('network', 2, 4);
+  assert.match(details.textContent, /Speed unavailable/);
+  assert.doesNotMatch(details.textContent, /left|Mbps/);
+});
