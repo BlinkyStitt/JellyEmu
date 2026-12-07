@@ -159,6 +159,7 @@ namespace JellyEmu.Controllers
         {
             const string contentType = "text/css; charset=utf-8";
             Response.ContentType = contentType;
+            Response.Headers["Cache-Control"] = "no-cache, must-revalidate";
 
             var assembly = typeof(JellyEmuResourceController).Assembly;
             var resourceName = assembly.GetManifestResourceNames()

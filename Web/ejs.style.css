@@ -86,16 +86,25 @@ canvas.ejs_canvas,
 
 .je-loader-back {
     position: absolute;
+    z-index: 2;
     top: max(16px, env(safe-area-inset-top));
-    left: max(16px, env(safe-area-inset-left));
-    min-height: 44px;
-    padding: 12px 16px;
+    right: max(16px, env(safe-area-inset-right));
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
     border: 1px solid rgba(255, 255, 255, .15);
-    border-radius: 12px;
+    border-radius: 50%;
     background: rgba(255, 255, 255, .1);
     color: #fff;
-    font-size: 14px;
     text-decoration: none;
+}
+
+.je-loader-back:focus-visible {
+    outline: 2px solid #00a4dc;
+    outline-offset: 2px;
 }
 
 #je-loader.je-dismiss {
@@ -232,7 +241,7 @@ canvas.ejs_canvas,
     z-index: 0;
 }
 
-#je-loader > *:not(#je-loader-backdrop) {
+#je-loader > *:not(#je-loader-backdrop):not(.je-loader-back) {
     position: relative;
     z-index: 1;
 }

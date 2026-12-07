@@ -337,6 +337,9 @@ export class PlayerBridge {
       : primaryRomUrl;
     const loaderStatus = document.getElementById('je-loader-status');
     if (loaderStatus) loaderStatus.textContent = 'Starting emulator…';
+    const loaderDetails = document.getElementById('je-loader-transfer-details');
+    if (loaderDetails) loaderDetails.textContent = 'Starting emulator…';
+    document.querySelector('#je-loader-transfer progress')?.removeAttribute('value');
 
     await this.emu.load(rom, {
       core: config.core,
