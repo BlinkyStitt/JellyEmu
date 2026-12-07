@@ -15,6 +15,56 @@
         return Math.ceil(bytes / 1e3) + ' KB';
     }
 
+    function byteProgress(bar, details, label, total) {
+        const started = performance.now();
+        bar?.setAttribute?.('aria-label', label + ' progress');
+        return function (loaded) {
+            if (!Number.isSafeInteger(total) || total <= 0) return;
+            const current = Math.min(loaded, total);
+            if (bar) { bar.max = total; bar.value = current; }
+            if (!details) return;
+            const elapsed = (performance.now() - started) / 1000;
+            const remaining = current >= total ? 0 : elapsed >= 0.25 && current > 0 ? Math.ceil((total - current) * elapsed / current) : null;
+            const eta = remaining === null ? ' · Estimating time…' : remaining > 0 ? ' · About ' + (remaining >= 60 ? Math.floor(remaining / 60) + 'm ' + remaining % 60 + 's' : remaining + 's') + ' left' : '';
+            details.textContent = label + ' · ' + Math.floor(100 * current / total) + '% · ' + formatGameSize(current) + ' of ' + formatGameSize(total) + eta;
+        };
+    }
+
+    // Estimate emulator startup from successful launches on this device and core.
+    // Never predict completion: only the emulator can declare itself ready.
+    JE.startStartupProgress = function (core) {
+        const bar = document.querySelector('#je-loader-transfer progress');
+        const details = document.getElementById('je-loader-transfer-details');
+        bar?.setAttribute?.('aria-label', 'Estimated emulator startup progress');
+        const key = 'jellyemu-startup-ms:' + String(core || 'unknown');
+        const started = performance.now();
+        let estimate = 0;
+        try { estimate = Number(global.localStorage.getItem(key)) || 0; } catch (_) {}
+        const show = () => {
+            const elapsed = Math.max(0, performance.now() - started);
+            if (estimate > 0) {
+                const percent = Math.min(95, Math.floor(elapsed / estimate * 100));
+                if (bar) { bar.max = 100; bar.value = percent; }
+                if (details) {
+                    const remaining = Math.ceil((estimate - elapsed) / 1000);
+                    details.textContent = remaining > 0 ? 'Starting emulator · ' + percent + '% estimated · About ' + remaining + 's left' : 'Starting emulator · Taking longer than usual…';
+                }
+            } else {
+                if (bar) { bar.max = 100; bar.value = 0; }
+                if (details) details.textContent = 'Starting emulator · Estimating time…';
+            }
+        };
+        show();
+        const timer = setInterval(show, 250);
+        return function (success) {
+            clearInterval(timer);
+            if (!success) return;
+            const elapsed = Math.max(1, performance.now() - started);
+            try { global.localStorage.setItem(key, String(estimate > 0 ? Math.round(estimate * 0.6 + elapsed * 0.4) : Math.round(elapsed))); } catch (_) {}
+            if (bar) { bar.max = 100; bar.value = 100; }
+        };
+    };
+
     // Store a small set of recently played ROMs. The server is checked before
     // every reuse; this cache is not an offline library or an authorization bypass.
     const romCacheName = 'jellyemu-rom-v1';
@@ -77,9 +127,11 @@
         });
     }
 
-    async function readCachedRom(db, key, metadata, responseType) {
+    async function readCachedRom(db, key, metadata, responseType, bar, details) {
         const entry = await romCacheAction(db, ['files'], 'readonly', transaction => transaction.objectStore('files').get(key));
         if (!entry?.complete || entry.size !== metadata.size) return null;
+        const report = byteProgress(bar, details, 'Loading from this device', entry.size);
+        report(0);
         if (entry.storage === 'opfs') {
             try {
                 const root = await navigator.storage.getDirectory();
@@ -87,7 +139,14 @@
                 if (file.size !== entry.size) { await deleteRom(db, entry); return null; }
                 entry.used = Date.now();
                 await romCacheAction(db, ['files'], 'readwrite', transaction => transaction.objectStore('files').put(entry));
-                return responseType === 'blob' ? file : file.arrayBuffer();
+                if (responseType === 'blob') { report(entry.size); return file; }
+                const output = new Uint8Array(entry.size);
+                for (let offset = 0; offset < entry.size; offset += romChunkSize) {
+                    const part = await file.slice(offset, Math.min(offset + romChunkSize, entry.size)).arrayBuffer();
+                    output.set(new Uint8Array(part), offset);
+                    report(offset + part.byteLength);
+                }
+                return output.buffer;
             } catch (error) {
                 if (error.name === 'NotFoundError') { await deleteRom(db, entry); return null; }
                 throw error;
@@ -103,6 +162,7 @@
             if (output) output.set(new Uint8Array(bytes), size);
             else parts.push(bytes);
             size += bytes.byteLength;
+            report(size);
         }
         if (size !== entry.size) { await deleteRom(db, entry); return null; }
         entry.used = Date.now();
@@ -154,6 +214,8 @@
         // without a file-backed store. They can still launch normally.
         if (game instanceof Blob && !writer && metadata.size > 1000 * 1000 * 1000) return;
         const entry = { key, itemId, size: metadata.size, chunks: Math.ceil(metadata.size / romChunkSize), used: Date.now(), complete: false, storage };
+        const report = byteProgress(bar, details, 'Saving on this device', entry.size);
+        report(0);
         try {
             await romCacheAction(db, ['files'], 'readwrite', transaction => transaction.objectStore('files').put(entry));
             for (let i = 0; i < entry.chunks; i++) {
@@ -164,8 +226,7 @@
                     if (part instanceof Blob) part = await part.arrayBuffer();
                     await romCacheAction(db, ['chunks'], 'readwrite', transaction => transaction.objectStore('chunks').put(part, key + ':' + i));
                 }
-                if (bar) { bar.max = entry.size; bar.value = Math.min((i + 1) * romChunkSize, entry.size); }
-                if (details) details.textContent = Math.floor(100 * Math.min((i + 1) * romChunkSize, entry.size) / entry.size) + '% saved';
+                report(Math.min((i + 1) * romChunkSize, entry.size));
             }
             if (writer) await writer.close();
             entry.complete = true;
@@ -179,7 +240,7 @@
 
     // Large PS2 blobs can exceed a browser's XHR buffer limit. Stream them
     // into a file-backed cache so neither download nor reuse needs a 3 GB array.
-    async function streamLargeRom(db, key, metadata, url, headers, status, bar, details) {
+    async function streamLargeRom(db, key, metadata, url, headers, bar, details) {
         if (!navigator.storage?.getDirectory) return null;
         let root, writer, reader, idleTimer;
         const filename = key.split('/').pop();
@@ -231,7 +292,6 @@
             if (loaded !== metadata.size || latest?.version !== metadata.version || latest.size !== metadata.size) throw new Error('Game changed during download.');
             entry.complete = true;
             await romCacheAction(db, ['files'], 'readwrite', transaction => transaction.objectStore('files').put(entry));
-            if (status) status.textContent = 'Starting emulator…';
             return await handle.getFile();
         } catch (error) {
             if (reader) await reader.cancel().catch(() => {});
@@ -259,7 +319,6 @@
     };
 
     JE.downloadGame = async function (url, headers, responseType) {
-        const status = document.getElementById('je-loader-status');
         const transfer = document.getElementById('je-loader-transfer');
         const bar = transfer?.querySelector('progress');
         const details = document.getElementById('je-loader-transfer-details');
@@ -270,14 +329,8 @@
                 if (metadata && metadata.size <= romCacheLimit) {
                     cacheKey = await romCacheKey(url, headers, metadata.version);
                     cache = await openRomCache();
-                    if (status) status.textContent = 'Checking saved game…';
-                    if (details) details.textContent = 'Checking this device…';
-                    bar?.removeAttribute('value');
-                    const cached = await readCachedRom(cache, cacheKey, metadata, responseType);
+                    const cached = await readCachedRom(cache, cacheKey, metadata, responseType, bar, details);
                     if (cached) {
-                        if (status) status.textContent = 'Loading game from this device…';
-                        if (details) details.textContent = 'Loading from this device…';
-                        bar?.removeAttribute('value');
                         cache.close();
                         return cached;
                     }
@@ -288,22 +341,21 @@
             cache?.close();
             cache = null;
         }
-        if (status) status.textContent = 'Downloading game…';
         if (transfer) transfer.hidden = false;
-        bar?.removeAttribute('value');
-        if (details) details.textContent = 'Waiting for data…';
+        if (metadata?.size) byteProgress(bar, details, 'Downloading', metadata.size)(0);
+        else if (details) details.textContent = 'Waiting for game size…';
 
         if (responseType === 'blob' && cache && cacheKey && metadata?.size > 1000 * 1000 * 1000) {
-            const file = await streamLargeRom(cache, cacheKey, metadata, url, headers, status, bar, details);
+            const file = await streamLargeRom(cache, cacheKey, metadata, url, headers, bar, details);
             if (file) {
                 cache.close();
-                bar?.removeAttribute('value');
                 if (details) details.textContent = 'Starting emulator…';
                 return file;
             }
         }
 
         let lastProgress = performance.now();
+        const downloadStarted = lastProgress;
         let sampleTime = lastProgress;
         let sampleBytes = 0;
         let bytesPerSecond = 0;
@@ -334,11 +386,13 @@
                     sampleTime = lastProgress;
                     sampleBytes = loaded;
 
+                    if (bytesPerSecond <= 0 && lastProgress - downloadStarted >= 250) bytesPerSecond = loaded / ((lastProgress - downloadStarted) / 1000);
                     const rate = bytesPerSecond > 0
                         ? ' · ' + (bytesPerSecond * 8 / 1e6).toFixed(1) + ' Mbps'
                         : '';
 
-                    if (!lengthComputable || total <= 0 || loaded > total) {
+                    total = lengthComputable && total > 0 ? total : metadata?.size || 0;
+                    if (total <= 0 || loaded > total) {
                         bar?.removeAttribute('value');
                         if (details) details.textContent = formatGameSize(loaded) + ' downloaded' + rate;
                         return;
@@ -357,7 +411,7 @@
                             const remaining = minutes ? minutes + 'm ' + (seconds % 60) + 's' : seconds + 's';
                             eta = ' · About ' + remaining + ' left';
                         }
-                        details.textContent = percent + '% · ' + formatGameSize(loaded) + ' of ' + formatGameSize(total) + rate + eta;
+                        details.textContent = 'Downloading · ' + percent + '% · ' + formatGameSize(loaded) + ' of ' + formatGameSize(total) + rate + eta;
                     }
                 };
 
@@ -378,7 +432,6 @@
                     if (latest?.version === metadata.version && latest.size === metadata.size) {
                         const size = game instanceof Blob ? game.size : game.byteLength;
                         if (size === metadata.size) {
-                            if (status) status.textContent = 'Saving game on this device…';
                             if (bar) { bar.max = size; bar.value = 0; }
                             if (details) details.textContent = 'Saving on this device…';
                             const itemId = new URL(url, global.location.href).pathname.match(/\/jellyemu\/rom\/([^/]+)/)?.[1] || '';
@@ -393,7 +446,6 @@
         } finally {
             cache?.close();
             clearInterval(idleTimer);
-            bar?.removeAttribute('value');
             if (details) details.textContent = 'Starting emulator…';
         }
     };
