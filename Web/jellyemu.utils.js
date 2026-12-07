@@ -19,10 +19,10 @@
         const percent = Math.floor(100 * Math.min(loaded, total) / total);
         const speed = bytesPerSecond > 0 ? (bytesPerSecond * 8 / 1e6).toFixed(1) + ' Mbps' : 'Measuring speed…';
         const seconds = bytesPerSecond > 0 ? Math.ceil((total - loaded) / bytesPerSecond) : null;
-        const time = seconds === null ? 'Estimating time…' : seconds > 0
+        const time = seconds === null ? '' : seconds > 0
             ? 'About ' + (seconds >= 60 ? Math.floor(seconds / 60) + 'm ' + seconds % 60 + 's' : seconds + 's') + ' left'
             : 'Download complete';
-        return 'Downloading ' + percent + '%\n' + formatGameSize(loaded) + ' of ' + formatGameSize(total) + ' @ ' + speed + '\n' + time;
+        return 'Downloading ' + percent + '%\n' + formatGameSize(loaded) + ' of ' + formatGameSize(total) + ' @ ' + speed + (time ? '\n' + time : '');
     }
 
     function byteProgress(bar, details, label, total) {
@@ -35,7 +35,7 @@
             if (!details) return;
             const elapsed = (performance.now() - started) / 1000;
             const remaining = current >= total ? 0 : elapsed >= 0.25 && current > 0 ? Math.ceil((total - current) * elapsed / current) : null;
-            const eta = remaining === null ? ' · Estimating time…' : remaining > 0 ? ' · About ' + (remaining >= 60 ? Math.floor(remaining / 60) + 'm ' + remaining % 60 + 's' : remaining + 's') + ' left' : '';
+            const eta = remaining === null ? '' : remaining > 0 ? ' · About ' + (remaining >= 60 ? Math.floor(remaining / 60) + 'm ' + remaining % 60 + 's' : remaining + 's') + ' left' : '';
             details.textContent = label + ' · ' + Math.floor(100 * current / total) + '% · ' + formatGameSize(current) + ' of ' + formatGameSize(total) + eta;
         };
     }
@@ -45,11 +45,14 @@
     JE.startStartupProgress = function (core) {
         const bar = document.querySelector('#je-loader-transfer progress');
         const details = document.getElementById('je-loader-transfer-details');
-        bar?.setAttribute?.('aria-label', 'Estimated emulator startup progress');
         const key = 'jellyemu-startup-ms:' + String(core || 'unknown');
         const started = performance.now();
         let estimate = 0;
-        try { estimate = Number(global.localStorage.getItem(key)) || 0; } catch (_) {}
+        try {
+            const previous = Number(global.localStorage.getItem(key));
+            if (Number.isFinite(previous) && previous > 0) estimate = previous;
+        } catch (_) {}
+        bar?.setAttribute?.('aria-label', estimate > 0 ? 'Estimated emulator startup progress' : 'Emulator startup');
         const show = () => {
             const elapsed = Math.max(0, performance.now() - started);
             if (estimate > 0) {
@@ -61,7 +64,7 @@
                 }
             } else {
                 if (bar) { bar.max = 100; bar.value = 0; }
-                if (details) details.textContent = 'Starting emulator · Estimating time…';
+                if (details) details.textContent = 'Starting emulator…';
             }
         };
         show();
