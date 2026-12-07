@@ -1,16 +1,18 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent } from 'react';
+import { useCallback, useEffect, useRef, type PointerEvent } from 'react';
 import { PlayerBridge } from '../services/playerBridge';
 
-const neutral = { x: 0, y: 0 };
 const noOtherButtons = new Set<number>();
 
 export function VirtualStick({ side, clickId, label: customLabel, onMove }: { side: 'left' | 'right'; clickId?: number; label?: string; onMove?: (x: number, y: number) => void }) {
   const pointer = useRef<number | null>(null);
   const centerTap = useRef(false);
   const releaseClick = useRef<number | null>(null);
-  const [position, setPosition] = useState(neutral);
+  const knobRef = useRef<HTMLSpanElement | null>(null);
   const clickLabel = side === 'left' ? 'L3' : 'R3';
   const label = customLabel ?? (side === 'left' ? 'Left analog stick' : 'Right analog stick');
+  const setKnobOffset = useCallback((x: number, y: number) => {
+    if (knobRef.current) knobRef.current.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+  }, []);
   const send = useCallback((x: number, y: number) => {
     if (onMove) onMove(x, y);
     else PlayerBridge.sendVirtualStick(side, x, y);
@@ -21,8 +23,8 @@ export function VirtualStick({ side, clickId, label: customLabel, onMove }: { si
     pointer.current = null;
     centerTap.current = false;
     send(0, 0);
-    setPosition(neutral);
-  }, [send]);
+    setKnobOffset(0, 0);
+  }, [send, setKnobOffset]);
 
   useEffect(() => {
     const release = () => {
@@ -57,7 +59,7 @@ export function VirtualStick({ side, clickId, label: customLabel, onMove }: { si
     const scale = centerTap.current || distance < 0.12 ? 0 : 1 / Math.max(1, distance);
     send(x * scale, y * scale);
     const travel = bounds.width / 4 - 2;
-    setPosition({ x: x * scale * travel, y: y * scale * travel });
+    setKnobOffset(x * scale * travel, y * scale * travel);
   };
 
   const end = (event: PointerEvent<HTMLDivElement>) => {
@@ -96,10 +98,10 @@ export function VirtualStick({ side, clickId, label: customLabel, onMove }: { si
       onLostPointerCapture={end}
     >
       <span
+        ref={knobRef}
         aria-hidden="true"
         className="pointer-events-none grid size-9 place-items-center rounded-full border border-white/40
-          bg-zinc-700 text-[10px] font-semibold text-white/90"
-        style={{ transform: `translate(${position.x}px, ${position.y}px)` }}
+          bg-zinc-700 text-[10px] font-semibold text-white/90 shadow will-change-transform"
       >
         {customLabel ? '↕' : clickId === undefined ? (side === 'left' ? 'L' : 'R') : clickLabel}
       </span>
