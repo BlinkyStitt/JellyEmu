@@ -245,6 +245,7 @@ export class PlayerBridge {
     const utils = (window as Window & {
       JellyEmu?: {
         downloadGame?: (url: string, headers: Record<string, string>, type: 'blob' | 'arraybuffer') => Promise<Blob | ArrayBuffer>;
+        startStartupProgress?: (core: string) => (success: boolean) => void;
       };
     }).JellyEmu;
 
@@ -335,24 +336,28 @@ export class PlayerBridge {
     const rom = utils?.downloadGame
       ? await utils.downloadGame(primaryRomUrl, this.getAuthHeaders(), config.core === 'play' ? 'blob' : 'arraybuffer')
       : primaryRomUrl;
-    const loaderStatus = document.getElementById('je-loader-status');
-    if (loaderStatus) loaderStatus.textContent = 'Starting emulator…';
     const loaderDetails = document.getElementById('je-loader-transfer-details');
     if (loaderDetails) loaderDetails.textContent = 'Starting emulator…';
-    document.querySelector('#je-loader-transfer progress')?.removeAttribute('value');
 
-    await this.emu.load(rom, {
-      core: config.core,
-      system: config.platformTag,
-      platformTag: config.platformTag,
-      preserveCanvas: config.inputScheme?.id === 'dos' ? true : undefined,
-      fileName: resolvedFileName,
-      gameId: config.itemId,
-      bios: biosMap,
-      additionalFiles,
-      initialSram,
-      initialStateSlot: slotIndex
-    });
+    const finishStartup = utils?.startStartupProgress?.(config.core || 'unknown');
+    try {
+      await this.emu.load(rom, {
+        core: config.core,
+        system: config.platformTag,
+        platformTag: config.platformTag,
+        preserveCanvas: config.inputScheme?.id === 'dos' ? true : undefined,
+        fileName: resolvedFileName,
+        gameId: config.itemId,
+        bios: biosMap,
+        additionalFiles,
+        initialSram,
+        initialStateSlot: slotIndex
+      });
+      finishStartup?.(true);
+    } catch (error) {
+      finishStartup?.(false);
+      throw error;
+    }
 
     // Apply Live Preferences
     if (config.activeShader) {

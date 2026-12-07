@@ -6,12 +6,13 @@ const { webcrypto } = require('node:crypto');
 
 function fixture() {
   const stores = { files: new Map(), chunks: new Map() };
-  const state = { version: 'one', gets: 0, denied: false, failPut: false, progress: null };
+  const state = { version: 'one', gets: 0, denied: false, failPut: false, progress: null, unknownLength: false, clock: 0, tick: null };
   const bar = { value: null, max: 1, removeAttribute() { this.value = null; } };
   const details = { textContent: '' };
   const transfer = { hidden: false, querySelector: () => bar };
   const status = { textContent: '' };
   const bytes = new Uint8Array([1, 2, 3, 4]);
+  const storage = new Map();
   const database = {
     createObjectStore() {}, close() {},
     transaction() {
@@ -51,7 +52,8 @@ function fixture() {
       state.gets++;
       this.status = state.denied ? 403 : 200;
       if (!state.denied) {
-        this.onprogress({ loaded: 2, total: 4, lengthComputable: true });
+        state.clock += 1000;
+        this.onprogress({ loaded: 2, total: state.unknownLength ? 0 : 4, lengthComputable: !state.unknownLength });
         state.progress = { value: bar.value, max: bar.max, details: details.textContent };
       }
       this.response = this.responseType === 'blob' ? new Blob([bytes]) : bytes.buffer.slice(0);
@@ -64,12 +66,13 @@ function fixture() {
     fetch: async () => new Response(null, { status: state.denied ? 403 : 200, headers: {
       'X-Rom-Version': state.version, 'X-Rom-Size': String(bytes.length)
     }}),
-    document: { getElementById: id => ({ 'je-loader-status': status, 'je-loader-transfer': transfer, 'je-loader-transfer-details': details })[id] || null }, performance, setInterval, clearInterval,
+    localStorage: { getItem: key => storage.get(key) || null, setItem: (key, value) => storage.set(key, value) },
+    document: { querySelector: () => bar, getElementById: id => ({ 'je-loader-status': status, 'je-loader-transfer': transfer, 'je-loader-transfer-details': details })[id] || null }, performance: { now: () => state.clock }, setInterval: fn => { state.tick = fn; return 1; }, clearInterval: () => {},
     location: { href: 'https://jellyfin.example/web/', origin: 'https://jellyfin.example' }
   };
   context.window = context;
   vm.runInNewContext(fs.readFileSync('../Web/jellyemu.utils.js', 'utf8'), context);
-  return { state, bar, details, transfer, load: (token, type = 'arraybuffer', url = '/jellyemu/rom/game-1/game.chd') => context.JellyEmu.downloadGame(url, { Authorization: token }, type), clear: id => context.JellyEmu.clearRomCache(id) };
+  return { state, bar, details, transfer, start: core => context.JellyEmu.startStartupProgress(core), load: (token, type = 'arraybuffer', url = '/jellyemu/rom/game-1/game.chd') => context.JellyEmu.downloadGame(url, { Authorization: token }, type), clear: id => context.JellyEmu.clearRomCache(id) };
 }
 
 test('reuses a verified ROM while isolating users and invalidating changed files', async () => {
@@ -121,11 +124,50 @@ test('caches each file in a multi-file game and clears them together', async () 
   assert.equal(state.gets, 4);
 });
 
-test('shows measured download progress and keeps a visible indeterminate bar for startup', async () => {
+test('shows measured download progress and retains the completed data bar', async () => {
   const { state, bar, details, transfer, load } = fixture();
   await load('user-a');
-  assert.deepEqual(state.progress, { value: 2, max: 4, details: '50% · 1 KB of 1 KB' });
+  assert.equal(state.progress.value, 2);
+  assert.equal(state.progress.max, 4);
+  assert.match(state.progress.details, /Downloading · 50%.*About 1s left/);
   assert.equal(transfer.hidden, false);
-  assert.equal(bar.value, null);
+  assert.equal(bar.value, 4);
   assert.equal(details.textContent, 'Starting emulator…');
+});
+
+test('uses authenticated ROM size when the browser cannot determine download length', async () => {
+  const { state, load } = fixture();
+  state.unknownLength = true;
+  await load('user-a');
+  assert.equal(state.progress.value, 2);
+  assert.equal(state.progress.max, 4);
+  assert.match(state.progress.details, /Downloading · 50%/);
+});
+
+test('reports cache reads as completed byte work without another download', async () => {
+  const { state, bar, details, load } = fixture();
+  await load('user-a');
+  await load('user-a');
+  assert.equal(state.gets, 1);
+  assert.equal(bar.value, 4);
+  assert.match(details.textContent, /Loading from this device · 100%/);
+  assert.doesNotMatch(details.textContent, /Estimating time/);
+});
+
+test('estimates startup from the previous successful launch and caps incomplete progress', () => {
+  const { state, bar, details, start } = fixture();
+  const first = start('pcsx');
+  assert.match(details.textContent, /Estimating time/);
+  state.clock += 2000;
+  first(true);
+  const second = start('pcsx');
+  state.clock += 1000;
+  state.tick();
+  assert.equal(bar.value, 50);
+  assert.match(details.textContent, /50% estimated · About 1s left/);
+  state.clock += 2000;
+  state.tick();
+  assert.equal(bar.value, 95);
+  assert.match(details.textContent, /Taking longer than usual/);
+  second(false);
 });
