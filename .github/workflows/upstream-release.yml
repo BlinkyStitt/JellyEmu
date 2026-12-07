@@ -55,6 +55,4 @@ jobs:
           fi
           gh pr create --base main --head "$branch" \
             --title "Update JellyEmu to upstream $tag" \
-            --body "Proposes upstream release [$tag](https://github.com/Jellyfin-PG/JellyEmu/releases/tag/$tag) at \`$release\`.
-
-Review the fork changes and resolve any conflicts before merging. GitHub requires a maintainer to approve the workflow runs created by its automation token."
+            --body "Proposes upstream release [$tag](https://github.com/Jellyfin-PG/JellyEmu/releases/tag/$tag) at \`$release\`. Review the fork changes and resolve any conflicts before merging. GitHub requires a maintainer to approve the workflow runs created by its automation token."
