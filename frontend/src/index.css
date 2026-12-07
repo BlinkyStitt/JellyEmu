@@ -18,7 +18,8 @@
 }
 
 #je-loader-transfer-details {
-  min-height: 2.5em;
+  white-space: pre-line;
+  min-height: 4.5em;
   padding-top: 0.5rem;
 }
 
