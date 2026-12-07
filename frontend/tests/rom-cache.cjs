@@ -129,7 +129,7 @@ test('shows measured download progress and retains the completed data bar', asyn
   await load('user-a');
   assert.equal(state.progress.value, 2);
   assert.equal(state.progress.max, 4);
-  assert.match(state.progress.details, /Downloading · 50%.*About 1s left/);
+  assert.match(state.progress.details, /Downloading 50%\n.* @ .* Mbps\nAbout 1s left/);
   assert.equal(transfer.hidden, false);
   assert.equal(bar.value, 4);
   assert.equal(details.textContent, 'Starting emulator…');
@@ -141,7 +141,7 @@ test('uses authenticated ROM size when the browser cannot determine download len
   await load('user-a');
   assert.equal(state.progress.value, 2);
   assert.equal(state.progress.max, 4);
-  assert.match(state.progress.details, /Downloading · 50%/);
+  assert.match(state.progress.details, /Downloading 50%/);
 });
 
 test('reports cache reads as completed byte work without another download', async () => {

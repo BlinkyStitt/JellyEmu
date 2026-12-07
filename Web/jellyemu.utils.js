@@ -15,6 +15,16 @@
         return Math.ceil(bytes / 1e3) + ' KB';
     }
 
+    function downloadDetails(loaded, total, bytesPerSecond) {
+        const percent = Math.floor(100 * Math.min(loaded, total) / total);
+        const speed = bytesPerSecond > 0 ? (bytesPerSecond * 8 / 1e6).toFixed(1) + ' Mbps' : 'Measuring speed…';
+        const seconds = bytesPerSecond > 0 ? Math.ceil((total - loaded) / bytesPerSecond) : null;
+        const time = seconds === null ? 'Estimating time…' : seconds > 0
+            ? 'About ' + (seconds >= 60 ? Math.floor(seconds / 60) + 'm ' + seconds % 60 + 's' : seconds + 's') + ' left'
+            : 'Download complete';
+        return 'Downloading ' + percent + '%\n' + formatGameSize(loaded) + ' of ' + formatGameSize(total) + ' @ ' + speed + '\n' + time;
+    }
+
     function byteProgress(bar, details, label, total) {
         const started = performance.now();
         bar?.setAttribute?.('aria-label', label + ' progress');
@@ -280,11 +290,7 @@
                 const now = performance.now(), seconds = (now - sampleTime) / 1000;
                 if (seconds >= 1) { rate = (loaded - sampleBytes) / seconds; sampleBytes = loaded; sampleTime = now; }
                 if (bar) { bar.max = metadata.size; bar.value = loaded; }
-                if (details) {
-                    const remaining = rate > 0 ? Math.ceil((metadata.size - loaded) / rate) : 0;
-                    const eta = remaining > 0 ? ' · About ' + (remaining >= 60 ? Math.floor(remaining / 60) + 'm ' + remaining % 60 + 's' : remaining + 's') + ' left' : '';
-                    details.textContent = Math.floor(100 * loaded / metadata.size) + '% · ' + formatGameSize(loaded) + ' of ' + formatGameSize(metadata.size) + (rate > 0 ? ' · ' + (rate * 8 / 1e6).toFixed(1) + ' Mbps' : '') + eta;
-                }
+                if (details) details.textContent = downloadDetails(loaded, metadata.size, rate);
             }
             if (buffered) await writer.write(buffer.subarray(0, buffered));
             await writer.close(); writer = null;
@@ -342,7 +348,10 @@
             cache = null;
         }
         if (transfer) transfer.hidden = false;
-        if (metadata?.size) byteProgress(bar, details, 'Downloading', metadata.size)(0);
+        if (metadata?.size) {
+            if (bar) { bar.max = metadata.size; bar.value = 0; }
+            if (details) details.textContent = downloadDetails(0, metadata.size, 0);
+        }
         else if (details) details.textContent = 'Waiting for game size…';
 
         if (responseType === 'blob' && cache && cacheKey && metadata?.size > 1000 * 1000 * 1000) {
@@ -402,17 +411,7 @@
                         bar.max = total;
                         bar.value = loaded;
                     }
-                    if (details) {
-                        const percent = Math.floor(100 * loaded / total);
-                        const seconds = Math.ceil((total - loaded) / bytesPerSecond);
-                        let eta = '';
-                        if (Number.isFinite(seconds) && seconds > 0) {
-                            const minutes = Math.floor(seconds / 60);
-                            const remaining = minutes ? minutes + 'm ' + (seconds % 60) + 's' : seconds + 's';
-                            eta = ' · About ' + remaining + ' left';
-                        }
-                        details.textContent = 'Downloading · ' + percent + '% · ' + formatGameSize(loaded) + ' of ' + formatGameSize(total) + rate + eta;
-                    }
+                    if (details) details.textContent = downloadDetails(loaded, total, bytesPerSecond);
                 };
 
                 request.onload = () => {
