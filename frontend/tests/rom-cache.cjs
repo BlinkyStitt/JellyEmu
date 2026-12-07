@@ -6,9 +6,9 @@ const { webcrypto } = require('node:crypto');
 
 function fixture() {
   const stores = { files: new Map(), chunks: new Map() };
-  const state = { version: 'one', gets: 0, denied: false, failPut: false, progress: null, unknownLength: false, clock: 0, tick: null };
+  const state = { version: 'one', gets: 0, denied: false, failPut: false, progress: null, unknownLength: false, clock: 0, tick: null, messages: [] };
   const bar = { value: null, max: 1, removeAttribute() { this.value = null; } };
-  const details = { textContent: '' };
+  const details = { _text: '', get textContent() { return this._text; }, set textContent(value) { this._text = value; state.messages.push(value); } };
   const transfer = { hidden: false, querySelector: () => bar };
   const status = { textContent: '' };
   const bytes = new Uint8Array([1, 2, 3, 4]);
@@ -72,7 +72,7 @@ function fixture() {
   };
   context.window = context;
   vm.runInNewContext(fs.readFileSync('../Web/jellyemu.utils.js', 'utf8'), context);
-  return { state, bar, details, transfer, start: core => context.JellyEmu.startStartupProgress(core), load: (token, type = 'arraybuffer', url = '/jellyemu/rom/game-1/game.chd') => context.JellyEmu.downloadGame(url, { Authorization: token }, type), clear: id => context.JellyEmu.clearRomCache(id) };
+  return { state, bar, details, transfer, storage, start: core => context.JellyEmu.startStartupProgress(core), load: (token, type = 'arraybuffer', url = '/jellyemu/rom/game-1/game.chd') => context.JellyEmu.downloadGame(url, { Authorization: token }, type), clear: id => context.JellyEmu.clearRomCache(id) };
 }
 
 test('reuses a verified ROM while isolating users and invalidating changed files', async () => {
@@ -157,8 +157,11 @@ test('reports cache reads as completed byte work without another download', asyn
 test('estimates startup from the previous successful launch and caps incomplete progress', () => {
   const { state, bar, details, start } = fixture();
   const first = start('pcsx');
-  assert.match(details.textContent, /Estimating time/);
-  state.clock += 2000;
+  assert.equal(details.textContent, 'Starting emulator…');
+  state.clock += 1000;
+  state.tick();
+  assert.equal(details.textContent, 'Starting emulator…');
+  state.clock += 1000;
   first(true);
   const second = start('pcsx');
   state.clock += 1000;
@@ -170,4 +173,23 @@ test('estimates startup from the previous successful launch and caps incomplete 
   assert.equal(bar.value, 95);
   assert.match(details.textContent, /Taking longer than usual/);
   second(false);
+});
+
+test('does not promise a time before transfer speed can be measured', async () => {
+  const { state, load } = fixture();
+  await load('user-a');
+  const initial = state.messages.find(message => message.startsWith('Downloading 0%'));
+  assert.ok(initial);
+  assert.doesNotMatch(initial, /[Ee]stimating time|left/);
+  assert.match(state.progress.details, /About 1s left/);
+});
+
+test('ignores invalid saved startup estimates', () => {
+  const { storage, details, start } = fixture();
+  for (const value of ['Infinity', '-100', 'not-a-number']) {
+    storage.set('jellyemu-startup-ms:pcsx', value);
+    const finish = start('pcsx');
+    assert.equal(details.textContent, 'Starting emulator…');
+    finish(false);
+  }
 });
