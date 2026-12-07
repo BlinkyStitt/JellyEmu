@@ -130,7 +130,7 @@
         return true;
     }
 
-    async function writeCachedRom(db, key, game, metadata, details, itemId) {
+    async function writeCachedRom(db, key, game, metadata, bar, details, itemId) {
         if (!await prepareRomCache(db, metadata.size)) return;
         let writer;
         let storage = 'chunks';
@@ -164,7 +164,8 @@
                     if (part instanceof Blob) part = await part.arrayBuffer();
                     await romCacheAction(db, ['chunks'], 'readwrite', transaction => transaction.objectStore('chunks').put(part, key + ':' + i));
                 }
-                if (details) details.textContent = Math.floor(100 * (i + 1) / entry.chunks) + '% saved';
+                if (bar) { bar.max = entry.size; bar.value = Math.min((i + 1) * romChunkSize, entry.size); }
+                if (details) details.textContent = Math.floor(100 * Math.min((i + 1) * romChunkSize, entry.size) / entry.size) + '% saved';
             }
             if (writer) await writer.close();
             entry.complete = true;
@@ -270,9 +271,13 @@
                     cacheKey = await romCacheKey(url, headers, metadata.version);
                     cache = await openRomCache();
                     if (status) status.textContent = 'Checking saved game…';
+                    if (details) details.textContent = 'Checking this device…';
+                    bar?.removeAttribute('value');
                     const cached = await readCachedRom(cache, cacheKey, metadata, responseType);
                     if (cached) {
                         if (status) status.textContent = 'Loading game from this device…';
+                        if (details) details.textContent = 'Loading from this device…';
+                        bar?.removeAttribute('value');
                         cache.close();
                         return cached;
                     }
@@ -292,7 +297,8 @@
             const file = await streamLargeRom(cache, cacheKey, metadata, url, headers, status, bar, details);
             if (file) {
                 cache.close();
-                if (transfer) transfer.hidden = true;
+                bar?.removeAttribute('value');
+                if (details) details.textContent = 'Starting emulator…';
                 return file;
             }
         }
@@ -373,8 +379,10 @@
                         const size = game instanceof Blob ? game.size : game.byteLength;
                         if (size === metadata.size) {
                             if (status) status.textContent = 'Saving game on this device…';
+                            if (bar) { bar.max = size; bar.value = 0; }
+                            if (details) details.textContent = 'Saving on this device…';
                             const itemId = new URL(url, global.location.href).pathname.match(/\/jellyemu\/rom\/([^/]+)/)?.[1] || '';
-                            await writeCachedRom(cache, cacheKey, game, metadata, details, itemId);
+                            await writeCachedRom(cache, cacheKey, game, metadata, bar, details, itemId);
                         }
                     }
                 } catch (error) {
@@ -385,7 +393,8 @@
         } finally {
             cache?.close();
             clearInterval(idleTimer);
-            if (transfer) transfer.hidden = true;
+            bar?.removeAttribute('value');
+            if (details) details.textContent = 'Starting emulator…';
         }
     };
 
