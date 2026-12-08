@@ -9,7 +9,7 @@ permissions: {}
 
 # Share only this validation workflow's PR slot, including merged closes.
 concurrency:
-  group: "pr-ci-ci.yml-pull_request-${{ github.event.number || format('unknown-close-{0}', github.run_id) }}"
+  group: "pr-ci-v2-ci.yml-pull_request-${{ github.event.number || format('unknown-close-{0}', github.run_id) }}"
   cancel-in-progress: true
 
 jobs:

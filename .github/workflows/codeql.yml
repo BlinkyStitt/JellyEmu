@@ -9,7 +9,7 @@ on:
     - cron: '0 6 * * 1' # Runs every Monday morning
 
 concurrency:
-  group: pr-ci-codeql.yml-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  group: pr-ci-v2-codeql.yml-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
