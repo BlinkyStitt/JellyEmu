@@ -9,6 +9,7 @@ import {
 } from '../../types/player';
 import { PlayerSessionTracker } from './playerSession';
 import { romCache } from './romCache';
+import { readResponseWithProgress } from './streamProgress';
 import { RetroAchievementsService, PlayerAchievementItem } from './retroAchievementsService';
 import { ClipRecorder, ClipQualityPreset } from './clipRecorder';
 import { downloadRomWithProgress } from './romDownloader';
@@ -245,11 +246,13 @@ export class PlayerBridge {
 
     const utils = (window as Window & {
       JellyEmu?: {
-        downloadGame?: (url: string, headers: Record<string, string>, type: 'blob' | 'arraybuffer') => Promise<Blob | ArrayBuffer>;
+        downloadGame?: (url: string, headers: Record<string, string>, type: 'blob' | 'arraybuffer', onProgress?: (loaded: number, total: number, cached?: boolean) => void) => Promise<Blob | ArrayBuffer>;
+        gameProgress?: (files: Array<{ key: string; size: number }>) => (key: string, loaded: number, total: number, cached?: boolean) => void;
         startStartupProgress?: (core: string) => (success: boolean) => void;
       };
     }).JellyEmu;
 
+    let report = utils?.gameProgress?.([{ key: 'primary', size: 0 }]);
     // Fetch multi-file / folder manifest if applicable
     if (config.hasAdditionalFiles && config.itemId) {
       try {
@@ -259,22 +262,26 @@ export class PlayerBridge {
         });
         if (filesResp.ok) {
           const manifest = await filesResp.json();
-          const fileList: Array<{ name: string; url: string }> = Array.isArray(manifest?.files) ? manifest.files : [];
+          const fileList: Array<{ name: string; url: string; size?: number }> = Array.isArray(manifest?.files) ? manifest.files : [];
           if (manifest?.primaryFile && manifest?.primaryUrl) {
             primaryRomUrl = this.getUrl(manifest.primaryUrl);
             resolvedFileName = manifest.primaryFile;
           }
           const companions = fileList.filter((f) => f.name && f.name !== resolvedFileName && f.url);
           if (companions.length > 0) {
+            report = utils?.gameProgress?.([
+              { key: 'primary', size: fileList.find(file => file.name === resolvedFileName)?.size ?? 0 },
+              ...companions.map(file => ({ key: `companion:${file.name}`, size: file.size ?? 0 }))
+            ]);
             additionalFiles = [];
             for (const f of companions) {
               const url = this.getUrl(f.url);
               if (utils?.downloadGame) {
-                const data = await utils.downloadGame(url, this.getAuthHeaders(), 'arraybuffer');
+                const data = await utils.downloadGame(url, this.getAuthHeaders(), 'arraybuffer', (loaded, total, cached) => report?.(`companion:${f.name}`, loaded, total, cached));
                 additionalFiles.push({ name: f.name, data: new Uint8Array(data as ArrayBuffer) });
               } else {
                 const r = await fetch(url, { headers: this.getAuthHeaders() });
-                if (r.ok) additionalFiles.push({ name: f.name, data: new Uint8Array(await r.arrayBuffer()) });
+                if (r.ok) additionalFiles.push({ name: f.name, data: new Uint8Array(await readResponseWithProgress(r, (loaded, total) => report?.(`companion:${f.name}`, loaded, total))) });
               }
             }
           }
@@ -335,7 +342,7 @@ export class PlayerBridge {
 
     // Keep PS2 disc images as blobs so RetroKit can read slices without copying the whole disc into an ArrayBuffer.
     const rom = utils?.downloadGame
-      ? await utils.downloadGame(primaryRomUrl, this.getAuthHeaders(), config.core === 'play' ? 'blob' : 'arraybuffer')
+      ? await utils.downloadGame(primaryRomUrl, this.getAuthHeaders(), config.core === 'play' ? 'blob' : 'arraybuffer', (loaded, total, cached) => report?.('primary', loaded, total, cached))
       : primaryRomUrl;
     const loaderDetails = document.getElementById('je-loader-transfer-details');
     if (loaderDetails) loaderDetails.textContent = 'Starting emulator…';

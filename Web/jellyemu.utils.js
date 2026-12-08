@@ -17,7 +17,7 @@
 
     function downloadDetails(loaded, total, bytesPerSecond) {
         const percent = Math.floor(100 * Math.min(loaded, total) / total);
-        const speed = bytesPerSecond > 0 ? (bytesPerSecond * 8 / 1e6).toFixed(1) + ' Mbps' : 'Measuring speed…';
+        const speed = bytesPerSecond === null ? 'Speed unavailable' : bytesPerSecond > 0 ? (bytesPerSecond * 8 / 1e6).toFixed(1) + ' Mbps' : 'Measuring speed…';
         const seconds = bytesPerSecond > 0 ? Math.ceil((total - loaded) / bytesPerSecond) : null;
         const time = seconds === null ? '' : seconds > 0
             ? 'About ' + (seconds >= 60 ? Math.floor(seconds / 60) + 'm ' + seconds % 60 + 's' : seconds + 's') + ' left'
@@ -39,6 +39,35 @@
             details.textContent = label + ' · ' + Math.floor(100 * current / total) + '% · ' + formatGameSize(current) + ' of ' + formatGameSize(total) + eta;
         };
     }
+
+    // Track all game files together. Unknown sizes keep the bar indeterminate.
+    JE.gameProgress = function (files) {
+        const parts = new Map(files.map(file => [file.key, { loaded: 0, total: file.size > 0 ? file.size : 0 }]));
+        const transfer = document.getElementById('je-loader-transfer');
+        const bar = transfer?.querySelector('progress');
+        const details = document.getElementById('je-loader-transfer-details');
+        const started = performance.now();
+        let usedCache = false;
+        if (transfer) transfer.hidden = false;
+        return (key, loaded, total, cached) => {
+            usedCache ||= Boolean(cached);
+            const part = parts.get(key);
+            if (!part) return;
+            part.loaded = Math.max(0, loaded);
+            if (Number.isSafeInteger(total) && total > 0) part.total = total;
+            const all = Array.from(parts.values());
+            const current = all.reduce((sum, value) => sum + value.loaded, 0);
+            const size = all.every(value => value.total > 0) ? all.reduce((sum, value) => sum + value.total, 0) : 0;
+            const seconds = (performance.now() - started) / 1000;
+            if (size > 0 && current <= size) {
+                if (bar) { bar.max = size; bar.value = current; }
+                if (details) details.textContent = downloadDetails(current, size, usedCache ? null : seconds > 0 ? current / seconds : 0);
+            } else {
+                bar?.removeAttribute('value');
+                if (details) details.textContent = formatGameSize(current) + ' downloaded';
+            }
+        };
+    };
 
     // Estimate emulator startup from successful launches on this device and core.
     // Never predict completion: only the emulator can declare itself ready.
@@ -253,7 +282,7 @@
 
     // Large PS2 blobs can exceed a browser's XHR buffer limit. Stream them
     // into a file-backed cache so neither download nor reuse needs a 3 GB array.
-    async function streamLargeRom(db, key, metadata, url, headers, bar, details) {
+    async function streamLargeRom(db, key, metadata, url, headers, bar, details, onProgress) {
         if (!navigator.storage?.getDirectory) return null;
         let root, writer, reader, idleTimer;
         const filename = key.split('/').pop();
@@ -292,8 +321,11 @@
                 }
                 const now = performance.now(), seconds = (now - sampleTime) / 1000;
                 if (seconds >= 1) { rate = (loaded - sampleBytes) / seconds; sampleBytes = loaded; sampleTime = now; }
-                if (bar) { bar.max = metadata.size; bar.value = loaded; }
-                if (details) details.textContent = downloadDetails(loaded, metadata.size, rate);
+                if (onProgress) onProgress(loaded, metadata.size);
+                else {
+                    if (bar) { bar.max = metadata.size; bar.value = loaded; }
+                    if (details) details.textContent = downloadDetails(loaded, metadata.size, rate);
+                }
             }
             if (buffered) await writer.write(buffer.subarray(0, buffered));
             await writer.close(); writer = null;
@@ -327,7 +359,7 @@
         }
     };
 
-    JE.downloadGame = async function (url, headers, responseType) {
+    JE.downloadGame = async function (url, headers, responseType, onProgress) {
         const transfer = document.getElementById('je-loader-transfer');
         const bar = transfer?.querySelector('progress');
         const details = document.getElementById('je-loader-transfer-details');
@@ -340,6 +372,7 @@
                     cache = await openRomCache();
                     const cached = await readCachedRom(cache, cacheKey, metadata, responseType, bar, details);
                     if (cached) {
+                        onProgress?.(metadata.size, metadata.size, true);
                         cache.close();
                         return cached;
                     }
@@ -358,7 +391,7 @@
         else if (details) details.textContent = 'Waiting for game size…';
 
         if (responseType === 'blob' && cache && cacheKey && metadata?.size > 1000 * 1000 * 1000) {
-            const file = await streamLargeRom(cache, cacheKey, metadata, url, headers, bar, details);
+            const file = await streamLargeRom(cache, cacheKey, metadata, url, headers, bar, details, onProgress);
             if (file) {
                 cache.close();
                 if (details) details.textContent = 'Starting emulator…';
@@ -404,6 +437,7 @@
                         : '';
 
                     total = lengthComputable && total > 0 ? total : metadata?.size || 0;
+                    if (onProgress) { onProgress(loaded, total); return; }
                     if (total <= 0 || loaded > total) {
                         bar?.removeAttribute('value');
                         if (details) details.textContent = formatGameSize(loaded) + ' downloaded' + rate;
@@ -422,6 +456,8 @@
                         reject(new Error('Game download failed (HTTP ' + request.status + ').'));
                         return;
                     }
+                    const size = request.response instanceof Blob ? request.response.size : request.response.byteLength;
+                    onProgress?.(size, metadata?.size || size);
                     resolve(request.response);
                 };
                 request.onerror = () => reject(new Error('Connection lost while downloading the game.'));

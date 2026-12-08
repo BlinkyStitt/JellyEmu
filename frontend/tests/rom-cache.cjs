@@ -72,7 +72,7 @@ function fixture() {
   };
   context.window = context;
   vm.runInNewContext(fs.readFileSync('../Web/jellyemu.utils.js', 'utf8'), context);
-  return { state, bar, details, transfer, storage, start: core => context.JellyEmu.startStartupProgress(core), load: (token, type = 'arraybuffer', url = '/jellyemu/rom/game-1/game.chd') => context.JellyEmu.downloadGame(url, { Authorization: token }, type), clear: id => context.JellyEmu.clearRomCache(id) };
+  return { state, bar, details, transfer, storage, start: core => context.JellyEmu.startStartupProgress(core), load: (token, type = 'arraybuffer', url = '/jellyemu/rom/game-1/game.chd', onProgress) => context.JellyEmu.downloadGame(url, { Authorization: token }, type, onProgress), progress: files => context.JellyEmu.gameProgress(files), clear: id => context.JellyEmu.clearRomCache(id) };
 }
 
 test('reuses a verified ROM while isolating users and invalidating changed files', async () => {
@@ -192,4 +192,38 @@ test('ignores invalid saved startup estimates', () => {
     assert.equal(details.textContent, 'Starting emulator…');
     finish(false);
   }
+});
+
+
+test('reports aggregate progress and cache hits without another download', async () => {
+  const { state, bar, load, progress } = fixture();
+  const report = progress([{ key: 'primary', size: 4 }, { key: 'track', size: 4 }]);
+  await load('user-a', 'arraybuffer', '/jellyemu/rom/game-1/track.bin', (loaded, total) => report('track', loaded, total));
+  assert.equal(bar.max, 4); // cache save has its own phase
+  await load('user-a', 'arraybuffer', '/jellyemu/rom/game-1/track.bin', (loaded, total) => report('primary', loaded, total));
+  assert.equal(state.gets, 1);
+  assert.equal(bar.max, 8);
+  assert.equal(bar.value, 8);
+});
+
+test('aggregate progress stays indeterminate until every file size is known', () => {
+  const { bar, progress } = fixture();
+  const report = progress([{ key: 'primary', size: 4 }, { key: 'track', size: 0 }]);
+  report('primary', 2, 4);
+  assert.equal(bar.value, null);
+  report('track', 1, 2);
+  assert.equal(bar.max, 6);
+  assert.equal(bar.value, 3);
+});
+
+
+test('does not estimate network speed from cached bytes', () => {
+  const { state, details, progress } = fixture();
+  const report = progress([{ key: 'cached', size: 4 }, { key: 'network', size: 4 }]);
+  state.clock = 1000;
+  report('cached', 4, 4, true);
+  state.clock = 2000;
+  report('network', 2, 4);
+  assert.match(details.textContent, /Speed unavailable/);
+  assert.doesNotMatch(details.textContent, /left|Mbps/);
 });
